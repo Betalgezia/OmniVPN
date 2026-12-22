@@ -1,0 +1,1583 @@
+diff --git a/README.md b/README.md
+index 7d3cef1912cef7f78a1f3e5d4c13ae1043d783e5..137d004c2bacb3f0a1784c2fb9294e7098f2057b 100644
+--- a/README.md
++++ b/README.md
+@@ -54,6 +54,7 @@ Implemented:
+ - HTTPS-only subscription fetching with bounded redirects/body size and per-source Room replacement.
+ - Room-backed node/subscription persistence.
+ - Cloudflare WARP bootstrap, optional WARP+ license application and encrypted AndroidKeyStore cache.
++- Steer-style WARP obfuscation autotune: Cloudflare endpoint pool + port scan, I1 mask rotation (QUIC/DNS/STUN/iCloud/SIP), real-traffic verification, Russian-exit filtering and ranked fallbacks.
+ - Minimal functional Compose UI and VPN permission flow.
+ - Gradle Wrapper 9.3.1 committed to the repository.
+ - GitHub Actions build/test workflow plus Gradle Wrapper integrity validation.
+@@ -100,6 +101,32 @@ For the current Android build, the Kotlin/Java bytecode target is Java 17.
+ GitHub Actions runs on pushes to `main`, pull requests targeting `main`, and manual `workflow_dispatch`. Commits made by automation with GitHub's `GITHUB_TOKEN` do not normally create another workflow run, so for a deterministic CI check use **Run workflow** or push from a human-authenticated account. citeturn420831search0
+ 
+ 
++## WARP obfuscation autotune (Steer-style)
++
++The Settings sheet's **«Подобрать параметры»** button now uses the same selection method as
++the Steer engine in [Zapret Manager](https://github.com/StressOzz/Zapret-Manager): it does
++not trust a single hardcoded WARP endpoint, and it does not vary real WireGuard packets
++(Cloudflare only understands vanilla WireGuard).
++
++Instead it walks the variables that are safe to change before the handshake:
++
++1. the current saved profile, to confirm what already works;
++2. Cloudflare's published WARP `/24` pools (`.1` plus random hosts) on port `2408`;
++3. the other main WARP ports (`500`, `4500`, `1701`, `987`);
++4. a spread of the extended WARP port list;
++5. the I1 decoy mask rotation - QUIC, fresh QUIC, DNS, STUN, iCloud DNS, SIP, no mask;
++6. two alternate junk sizes (`jc/jmin/jmax`) as a last resort.
++
++Every candidate is a real AmneziaWG-over-WARP tunnel in one sing-box engine run, checked
++with an actual HTTPS request. The fastest survivors are then held open for 18 seconds
++(WARP's characteristic "handshake passes, tunnel dies" DPI failure) and asked for their
++exit through `speed.cloudflare.com/meta`; Russian exits are discarded, exactly like Steer's
++`DME SVX LED KJA REN OVB KZN AER VVO` list. The fastest surviving non-Russian combination is
++applied, and the next three are stored as fallbacks.
++
++See [docs/warp-autotune.md](docs/warp-autotune.md) for the full algorithm and the mapping
++to Steer's shell functions.
++
+ ## Remaining verification
+ 
+ A local Windows build was successfully confirmed before the latest runtime/parser hardening with Gradle 9.3.0, AGP 8.13.0 and JDK 25.
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/MainActivity.kt b/app/src/main/java/com/betalgezia/omnivpn/MainActivity.kt
+index 88967819ec14827a23ac93f73cf72a590a10f8dc..ec792cd5f7929dc9e4599301feae7f0c41aefc8e 100644
+--- a/app/src/main/java/com/betalgezia/omnivpn/MainActivity.kt
++++ b/app/src/main/java/com/betalgezia/omnivpn/MainActivity.kt
+@@ -2216,11 +2216,15 @@ private fun SecondaryButton(
+ // ============================ Obfuscation card =========================
+ 
+ private fun obfLabel(obf: AwgObfuscation): String {
+-    val i1 = if (obf.i1.isNullOrBlank()) "—" else "QUIC"
+-    val ep = obf.endpoint?.substringBefore(':')?.let { " · $it" } ?: ""
+-    return "jc ${obf.jc} · ${obf.jmin}–${obf.jmax} · i1 $i1$ep"
++    val mask = WarpMasks.labelFor(obf.maskId)
++    val ep = obf.endpoint ?: "авто"
++    val exit = obf.exit?.label?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
++    return "jc ${obf.jc} · ${obf.jmin}–${obf.jmax} · $mask · $ep$exit"
+ }
+ 
++private fun obfShortLabel(obf: AwgObfuscation): String =
++    "${WarpMasks.labelFor(obf.maskId)} · ${obf.endpoint ?: "авто"}"
++
+ @androidx.compose.runtime.Composable
+ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn: Boolean) {
+     val tuneState by viewModel.tuneState.collectAsStateWithLifecycle()
+@@ -2253,9 +2257,10 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
+         // Current-value chips
+         val chips = buildList {
+             add("jc ${obf.jc}"); add("jmin ${obf.jmin}"); add("jmax ${obf.jmax}")
+-            add("i1 ${if (obf.i1.isNullOrBlank()) "нет" else "QUIC"}")
++            add("маска ${WarpMasks.labelFor(obf.maskId)}")
++            add("ep ${obf.endpoint ?: "авто"}")
++            obf.exit?.label?.takeIf { it.isNotBlank() }?.let { add("узел $it") }
+             add("s1–s4 0"); add("h1–h4 стд")
+-            obf.endpoint?.let { add("ep ${it.substringBefore(':')}") }
+         }
+         MonoChipRow(chips)
+         Spacer(Modifier.height(11.dp))
+@@ -2280,14 +2285,23 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
+                 }
+                 Spacer(Modifier.height(7.dp))
+                 Text(
+-                    "Подбор запускается только вручную: около 15 вариантов проверяются на 3 лучших адресах WARP. " +
+-                        "Пока вы его не запустите, используются стандартные параметры.",
++                    "Перебирает адреса и порты Cloudflare WARP и маски первого пакета " +
++                        "(QUIC, DNS, STUN, iCloud, SIP), проверяя каждую связку настоящим туннелем. " +
++                        "Занимает 1–3 минуты. Пока вы его не запустите, используются стандартные параметры.",
+                     fontSize = 11.5.sp, color = Nocturne.neutral500
+                 )
+             }
+             is TuneState.Running -> {
++                Text(st.stage, fontSize = 12.5.sp, color = Nocturne.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                st.mask?.takeIf { it.isNotBlank() }?.let {
++                    Text("маска: $it", fontSize = 11.sp, color = Nocturne.neutral500)
++                }
++                Spacer(Modifier.height(6.dp))
+                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+-                    Text("Вариант ${st.step} из ${st.total}", fontSize = 12.5.sp, color = Nocturne.text, modifier = Modifier.weight(1f))
++                    Text(
++                        if (st.total > 0) "Проверено ${st.step} из ${st.total}" else "Готовим перебор…",
++                        fontSize = 12.5.sp, color = Nocturne.neutral300, modifier = Modifier.weight(1f)
++                    )
+                     if (st.okCount > 0) Text("рабочих: ${st.okCount}", fontSize = 12.5.sp, color = Nocturne.warpAmber, fontFamily = FontFamily.Monospace)
+                 }
+                 Spacer(Modifier.height(8.dp))
+@@ -2298,10 +2312,28 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
+                 Spacer(Modifier.height(8.dp))
+                 st.log.forEach { line ->
+                     val ok = line.latencyMs != null
+-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(vertical = 1.dp)) {
+-                        Box(Modifier.size(6.dp).clip(CircleShape).background(if (ok) Nocturne.connected else Nocturne.neutral600))
+-                        Text(obfLabel(line.candidate), fontSize = 11.sp, color = Nocturne.neutral400, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+-                        Text(if (ok) "${line.latencyMs} мс" else "нет рукопожатия", fontSize = 11.sp, color = if (ok) Nocturne.connected else Nocturne.neutral600, fontFamily = FontFamily.Monospace)
++                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(vertical = 2.dp)) {
++                        Box(Modifier.padding(top = 4.dp).size(6.dp).clip(CircleShape).background(if (ok) Nocturne.connected else Nocturne.neutral600))
++                        Column(modifier = Modifier.weight(1f)) {
++                            Text(
++                                obfShortLabel(line.candidate),
++                                fontSize = 11.sp, color = Nocturne.neutral400,
++                                fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis
++                            )
++                            line.detail?.let { detail ->
++                                Text(
++                                    detail,
++                                    fontSize = 9.5.sp,
++                                    color = if (ok) Nocturne.neutral500 else Nocturne.neutral600,
++                                    maxLines = 1, overflow = TextOverflow.Ellipsis
++                                )
++                            }
++                        }
++                        Text(
++                            if (ok) "${line.latencyMs} мс" else "—",
++                            fontSize = 11.sp, color = if (ok) Nocturne.connected else Nocturne.neutral600,
++                            fontFamily = FontFamily.Monospace
++                        )
+                     }
+                 }
+                 Spacer(Modifier.height(8.dp))
+@@ -2311,11 +2343,19 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
+                 Column(
+                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Nocturne.connected.copy(alpha = 0.10f)).border(1.dp, Nocturne.connected.copy(alpha = 0.35f), RoundedCornerShape(10.dp)).padding(11.dp)
+                 ) {
+-                    Text("Найден рабочий вариант · ${st.latencyMs} мс", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Nocturne.connected)
++                    Text("Найдена рабочая связка · ${st.latencyMs} мс", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Nocturne.connected)
+                     Spacer(Modifier.height(6.dp))
+                     Text(obfLabel(st.best), fontSize = 11.5.sp, color = Nocturne.neutral200, fontFamily = FontFamily.Monospace)
+                     Spacer(Modifier.height(4.dp))
+-                    Text("Рабочих вариантов: ${st.okCount} из ${st.total}. Выбран самый быстрый.", fontSize = 11.5.sp, color = Nocturne.neutral400)
++                    Text(
++                        buildString {
++                            append("Рабочих связок: ${st.okCount}. ")
++                            st.exit?.label?.takeIf { it.isNotBlank() }?.let { append("Узел выхода: $it. ") }
++                            append("Выбран самый быстрый зарубежный.")
++                            if (st.alternatives.isNotEmpty()) append(" Запасных рабочих: ${st.alternatives.size}.")
++                        },
++                        fontSize = 11.5.sp, color = Nocturne.neutral400
++                    )
+                     Spacer(Modifier.height(8.dp))
+                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                         OutlineButton(label = "Применить", color = Nocturne.connected, enabled = true, modifier = Modifier.weight(1f), onClick = { viewModel.applyTune() }) {}
+@@ -2327,9 +2367,9 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
+                 Column(
+                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Nocturne.error.copy(alpha = 0.10f)).padding(11.dp)
+                 ) {
+-                    Text("Рабочих вариантов не найдено", fontSize = 13.sp, color = Nocturne.error)
++                    Text("Рабочих связок не найдено", fontSize = 13.sp, color = Nocturne.error)
+                     Spacer(Modifier.height(4.dp))
+-                    Text("Текущие параметры не изменены.", fontSize = 11.5.sp, color = Nocturne.neutral400)
++                    Text("Проверено ${st.total} вариантов. Текущие параметры не изменены.", fontSize = 11.5.sp, color = Nocturne.neutral400)
+                     Spacer(Modifier.height(8.dp))
+                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                         SecondaryButton(label = "Повторить", enabled = !busy && canStartVpn, modifier = Modifier.weight(1f), onClick = { viewModel.startTune() }) {}
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/MainViewModel.kt b/app/src/main/java/com/betalgezia/omnivpn/MainViewModel.kt
+index 56fdb862452571bffeeb1c137a1887c1b6f4e5fd..063bf6b2f41a33dcb01228a4c2a62d28b9678d98 100644
+--- a/app/src/main/java/com/betalgezia/omnivpn/MainViewModel.kt
++++ b/app/src/main/java/com/betalgezia/omnivpn/MainViewModel.kt
+@@ -231,7 +231,7 @@ class MainViewModel @Inject constructor(
+         tuneJob?.cancel()
+         // Placeholder so the sheet switches to the "running" UI immediately;
+         // the first real emit replaces it with an accurate step/total.
+-        _tuneState.value = TuneState.Running(0, 15, emptyList(), 0)
++        _tuneState.value = TuneState.Running("Готовим перебор…", 0, 0, emptyList(), 0)
+         tuneJob = viewModelScope.launch {
+             _busy.value = true
+             try {
+@@ -261,7 +261,7 @@ class MainViewModel @Inject constructor(
+     fun applyTune() {
+         val found = _tuneState.value as? TuneState.Found ?: return
+         viewModelScope.launch {
+-            warpObfuscationTuner.apply(found.best)
++            warpObfuscationTuner.apply(found.best, found.alternatives)
+             refreshObfuscationState()
+             _tuneState.value = TuneState.Idle
+             _message.value = "Obfuscation applied for this network"
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/vpn/NodeHealthChecker.kt b/app/src/main/java/com/betalgezia/omnivpn/vpn/NodeHealthChecker.kt
+index ddee85a6d0ad133cb8491d0b5bf456de049b5317..076f650a2fab9331877fe38ea6b4d1faa544ddd0 100644
+--- a/app/src/main/java/com/betalgezia/omnivpn/vpn/NodeHealthChecker.kt
++++ b/app/src/main/java/com/betalgezia/omnivpn/vpn/NodeHealthChecker.kt
+@@ -41,6 +41,13 @@ sealed interface NodeHealth {
+     data class Unreachable(val reason: String) : NodeHealth
+ }
+ 
++/** One candidate's outcome from a WARP batch probe (see [NodeHealthChecker.checkWarpBatch]). */
++data class WarpBatchResult(
++    val node: Node,
++    val health: NodeHealth,
++    val exit: WarpExit? = null
++)
++
+ enum class TestMode {
+     /**
+      * Opens a socket to the server and nothing more. Seconds for a whole list,
+@@ -189,6 +196,174 @@ class NodeHealthChecker @Inject constructor(
+         }
+     }
+ 
++    /**
++     * Probes a batch of WARP/AmneziaWG candidate endpoints in ONE engine run,
++     * the way Steer's WARP scan checks a pool of Cloudflare entry points:
++     * every candidate becomes its own `wireguard` endpoint in a single
++     * sing-box config (see [SingBoxConfigBuilder.buildProbeConfig]), and each
++     * one is exercised with a real HTTPS request through its own tunnel.
++     *
++     * Why a batch instead of [check] per candidate: a full Steer-style scan
++     * is dozens of endpoints, and starting/stopping the one global engine for
++     * each of them would dominate the run time. The engine can hold many
++     * WireGuard endpoints at once, so they are probed concurrently (bounded by
++     * [concurrency] and by one CommandClient per worker, same as
++     * [probeInParallel]).
++     *
++     * @param holdMs when > 0, a candidate that passed the first request is
++     * held open for this long and requested again. WARP's characteristic DPI
++     * failure is a successful handshake that goes silent ~15s later; without
++     * this second check a shape that dies mid-tunnel would be selected as
++     * "working" (the same reason [checkSustained] exists for single nodes).
++     * @param fetchExit when true, surviving candidates also fetch
++     * `speed.cloudflare.com/meta` through their own tunnel to learn the exit
++     * colo/country. The tuner uses it to reject Russian exits.
++     *
++     * Runs under the same [probeMutex] and single-engine constraint as
++     * [checkAll]; the caller must be disconnected.
++     */
++    suspend fun checkWarpBatch(
++        nodes: List<Node>,
++        timeoutMs: Int = WARP_BATCH_TIMEOUT_MS,
++        concurrency: Int = WARP_BATCH_CONCURRENCY,
++        holdMs: Long = 0L,
++        fetchExit: Boolean = false,
++        onResult: suspend (WarpBatchResult) -> Unit
++    ) {
++        val testable = nodes.filter { it.protocol == Protocol.AMNEZIAWG }
++        if (testable.isEmpty()) return
++
++        probeMutex.withLock {
++            val probe = SingBoxConfigBuilder.buildProbeConfig(testable)
++            for (node in testable) {
++                probe.buildErrors[node.id]?.let { onResult(WarpBatchResult(node, NodeHealth.Unreachable(it))) }
++            }
++            val tags = probe.tagsByNodeId
++            if (tags.isEmpty() || probe.json == null) return@withLock
++
++            if (engine.isRunning()) {
++                for (node in testable) {
++                    if (tags.containsKey(node.id)) {
++                        onResult(WarpBatchResult(node, NodeHealth.Unreachable("Disconnect the VPN before tuning")))
++                    }
++                }
++                return@withLock
++            }
++
++            val vetted = try {
++                OmniVpnApplication.libboxReady.await()
++                vetProbeConfig(testable, probe) { node, health -> onResult(WarpBatchResult(node, health)) }
++            } catch (cancelled: kotlinx.coroutines.CancellationException) {
++                throw cancelled
++            } catch (t: Throwable) {
++                android.util.Log.w(TAG, "checkWarpBatch: config pre-check failed, testing the batch as built", t)
++                probe
++            }
++            val vettedJson = vetted.json ?: return@withLock
++            val vettedTags = vetted.tagsByNodeId
++
++            runCatching {
++                OmniVpnApplication.libboxReady.await()
++                engine.start(vettedJson, ProbePlatformInterface(context), ProbeCommandServerHandler(), emitEvents = false)
++            }.onFailure { t ->
++                android.util.Log.e(TAG, "checkWarpBatch: probe engine failed to start", t)
++                for (node in testable) {
++                    if (vettedTags.containsKey(node.id)) {
++                        onResult(WarpBatchResult(node, NodeHealth.Unreachable(t.message ?: "Probe failed to start")))
++                    }
++                }
++                return@withLock
++            }
++
++            try {
++                val sentinelClient = connectCommandClient()
++                try {
++                    val sentinel = probeOnce(sentinelClient, probe.sentinelTag, SENTINEL_TIMEOUT_MS)
++                    if (sentinel is ProbeOutcome.Reached) {
++                        error(
++                            "Test aborted: a request through a deliberately dead outbound succeeded, " +
++                                "so probes are not going through the servers at all"
++                        )
++                    }
++                } finally {
++                    runCatching { sentinelClient.disconnect() }
++                }
++
++                val gate = Semaphore(concurrency.coerceAtLeast(1))
++                val resultLock = Mutex()
++                coroutineScope {
++                    for (node in testable) {
++                        val tag = vettedTags[node.id] ?: continue
++                        launch(Dispatchers.IO) {
++                            gate.withPermit {
++                                val client = runCatching { connectCommandClient() }.getOrElse {
++                                    android.util.Log.w(TAG, "checkWarpBatch: worker client failed", it)
++                                    resultLock.withLock {
++                                        onResult(WarpBatchResult(node, NodeHealth.Unreachable("Probe client failed")))
++                                    }
++                                    return@withPermit
++                                }
++                                try {
++                                    val first = probeOnce(client, tag, timeoutMs)
++                                    var health: NodeHealth = first.toHealth()
++                                    if (first is ProbeOutcome.Reached && holdMs > 0) {
++                                        delay(holdMs)
++                                        val second = probeOnce(client, tag, timeoutMs)
++                                        if (second !is ProbeOutcome.Reached) {
++                                            health = NodeHealth.Unreachable(
++                                                "Passed the handshake, died after ${holdMs / 1000}s"
++                                            )
++                                        }
++                                    }
++                                    val exit = if (fetchExit && health is NodeHealth.Reachable) {
++                                        fetchWarpExit(client, tag)
++                                    } else {
++                                        null
++                                    }
++                                    resultLock.withLock { onResult(WarpBatchResult(node, health, exit)) }
++                                } finally {
++                                    runCatching { client.disconnect() }
++                                }
++                            }
++                        }
++                    }
++                }
++            } finally {
++                withContext(NonCancellable) {
++                    runCatching { engine.stop(emitDisconnected = false) }
++                        .onFailure { android.util.Log.w(TAG, "checkWarpBatch: engine.stop failed", it) }
++                }
++            }
++        }
++    }
++
++    /**
++     * Reads Cloudflare's own exit metadata through [tag]'s tunnel. null is a
++     * normal outcome: some networks block the metadata host while WARP itself
++     * works, and that must not disqualify an otherwise healthy candidate.
++     */
++    private suspend fun fetchWarpExit(client: CommandClient, tag: String): WarpExit? {
++        val result = withTimeoutOrNull((META_TIMEOUT_MS + WATCHDOG_GRACE_MS).toLong()) {
++            runCatching {
++                withContext(Dispatchers.IO) {
++                    client.getURLViaOutbound(tag, META_URL, META_TIMEOUT_MS, MAX_META_BYTES, HTTPHeaders())
++                }
++            }.getOrNull()
++        } ?: return null
++        if (result.status() != 200) return null
++        val content = result.content().orEmpty()
++        if (content.isBlank()) return null
++        return runCatching {
++            val json = org.json.JSONObject(content)
++            WarpExit(
++                colo = json.optString("colo").takeIf { it.isNotBlank() },
++                country = json.optString("country").takeIf { it.isNotBlank() },
++                city = json.optString("city").takeIf { it.isNotBlank() },
++                ip = json.optString("clientIp").takeIf { it.isNotBlank() }
++            ).takeIf { it.hasData }
++        }.getOrNull()
++    }
++
+     /**
+      * Takes every node whose outbound the core refuses out of [probe], reporting each with
+      * the core's own error, so the rest of the batch still gets tested.
+@@ -687,6 +862,18 @@ class NodeHealthChecker @Inject constructor(
+         const val CONNECT_TIMEOUT_MS = 3000L
+         const val WATCHDOG_GRACE_MS = 1500
+         const val MAX_RESPONSE_BYTES = 8192
++        // WARP autotune batches: a WARP handshake plus one HTTPS request is
++        // slower than a proxy probe, but a dead anycast address has to be
++        // written off fast enough that dozens of candidates stay practical.
++        const val WARP_BATCH_TIMEOUT_MS = 5000
++        // Eight tunnels at once: enough to scan a /24's worth of candidates in
++        // a few waves, few enough that a phone's radio and sing-box keep up.
++        const val WARP_BATCH_CONCURRENCY = 8
++        const val META_TIMEOUT_MS = 5000
++        const val MAX_META_BYTES = 16384
++        // Cloudflare's own view of the connection: colo, country, city, IP.
++        // Steer uses the same endpoint to refuse Russian exits.
++        const val META_URL = "https://speed.cloudflare.com/meta"
+         // generate_204 is defined to answer with exactly this status and an empty
+         // body - nothing else, ever - which is what makes it useful here: it's a
+         // response shape a Reality camouflage site (or anything else that isn't
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpAutotune.kt b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpAutotune.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff7631b06e598d02cdf70b6bcf8b38af251d3f93
+--- /dev/null
++++ b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpAutotune.kt
+@@ -0,0 +1,425 @@
++package com.betalgezia.omnivpn.vpn
++
++import java.util.Locale
++import kotlin.random.Random
++
++/**
++ * One I1 "decoy packet" shape: the extra packet AmneziaWG sends before the
++ * real WireGuard handshake so the first bytes on the wire look like some
++ * ordinary protocol instead of a bare WireGuard initiation.
++ *
++ * This is the only part of AmneziaWG that can be varied against *vanilla*
++ * WARP: Cloudflare's server parses the real handshake and data packets as
++ * plain WireGuard, so s1-s4/h1-h4 must stay at their identity values (see
++ * [AwgObfuscation]). What is left is the pre-handshake decoration, and that
++ * is exactly what Steer (Zapret Manager) rotates through when its scan finds
++ * no working WARP entry point.
++ *
++ * [i1] is a sing-box/AmneziaWG special-packet string: a sequence of
++ * `<b 0x...>` literal bytes and `<r N>` random bytes. null means "no decoy".
++ */
++data class WarpMask(
++    val id: String,
++    val label: String,
++    val i1: String?
++)
++
++/**
++ * Where a WARP tunnel actually exits, as reported by Cloudflare's own
++ * `speed.cloudflare.com/meta` endpoint through that tunnel.
++ *
++ * Steer refuses to keep a tunnel that lands in a Russian colo (`DME`, `SVX`,
++ * `LED`, ...): traffic flows, but the sites WARP is used for stay blocked.
++ * The same filter is applied here before a tuned profile can be chosen.
++ */
++data class WarpExit(
++    val colo: String? = null,
++    val country: String? = null,
++    val city: String? = null,
++    val ip: String? = null
++) {
++    val hasData: Boolean
++        get() = !colo.isNullOrBlank() || !country.isNullOrBlank() || !city.isNullOrBlank() || !ip.isNullOrBlank()
++
++    val isRussia: Boolean
++        get() = country?.equals("RU", ignoreCase = true) == true ||
++            RU_COLOS.contains(colo?.uppercase(Locale.ROOT).orEmpty())
++
++    /** "DME · RU" for the UI; empty when Cloudflare gave us nothing. */
++    val label: String
++        get() = listOfNotNull(
++            colo?.takeIf { it.isNotBlank() },
++            country?.takeIf { it.isNotBlank() }
++        ).joinToString(" · ")
++
++    companion object {
++        /**
++         * Cloudflare colos inside Russia. Same list Steer uses
++         * (`ST_RU_COLOS="DME SVX LED KJA REN OVB KZN AER VVO"`).
++         */
++        val RU_COLOS: Set<String> = setOf("DME", "SVX", "LED", "KJA", "REN", "OVB", "KZN", "AER", "VVO")
++    }
++}
++
++/**
++ * The mask catalog used by the autotuner, modelled on Steer's
++ * `AWG_I1_SET="quic2 dns stun icloud sip quic"` rotation.
++ *
++ * The first entry is OmniVPN's own proven QUIC blob, so the standard setup is
++ * always confirmed before anything is changed. The rest are the same protocol
++ * shapes Steer tries - fresh QUIC, DNS, STUN, iCloud DNS and SIP - plus a
++ * "no decoy" control case. DNS/STUN/SIP are generated with fresh random
++ * transaction data for every tuning run, exactly like Steer's `_i1_*`
++ * helpers, because a static blob shared by every user of a public guide is
++ * itself a fingerprint (the comment on `DPI_JUNK_OBFUSCATION` already warns
++ * about this).
++ */
++object WarpMasks {
++    const val QUIC = "quic"
++    const val QUIC_FRESH = "quic-fresh"
++    const val DNS = "dns"
++    const val STUN = "stun"
++    const val ICLOUD = "icloud"
++    const val SIP = "sip"
++    const val NONE = "none"
++
++    /**
++     * A QUIC Initial-shaped decoy whose connection id and payload are fresh
++     * random bytes on every handshake (`<r>` is generated by sing-box).
++     */
++    const val FRESH_QUIC_I1 = "<b 0xc00000000108><r 700>"
++
++    /**
++     * Steer's static iCloud-DNS-response mask (`AWG_I1_ICLOUD`): a DNS answer
++     * for icloud.com with a small random prefix. Kept verbatim - it is a
++     * protocol-shaped packet, not a fingerprint of this app.
++     */
++    const val ICLOUD_DNS_I1 =
++        "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
++
++    private val DNS_HOSTS = listOf("www.apple.com", "www.google.com", "www.microsoft.com", "cdn.jsdelivr.net")
++    private val ALPHABET = ('a'..'z') + ('0'..'9')
++
++    /**
++     * Builds one mask list per tuning run. Order matters: the proven QUIC
++     * mask first, then the other shapes only if the scan comes up empty.
++     */
++    fun build(random: Random = Random.Default): List<WarpMask> = listOf(
++        WarpMask(QUIC, "QUIC (стандарт)", WarpAccount.DEFAULT_OBFUSCATION.i1),
++        WarpMask(QUIC_FRESH, "QUIC свежий", FRESH_QUIC_I1),
++        WarpMask(DNS, "DNS-запрос", dnsDecoy(random)),
++        WarpMask(STUN, "STUN", stunDecoy(random)),
++        WarpMask(ICLOUD, "iCloud DNS", ICLOUD_DNS_I1),
++        WarpMask(SIP, "SIP OPTIONS", sipDecoy(random)),
++        WarpMask(NONE, "Без маски", null)
++    )
++
++    /** Human-readable label for a saved [AwgObfuscation.maskId]. */
++    fun labelFor(id: String?): String = when (id) {
++        QUIC -> "QUIC"
++        QUIC_FRESH -> "QUIC свежий"
++        DNS -> "DNS"
++        STUN -> "STUN"
++        ICLOUD -> "iCloud DNS"
++        SIP -> "SIP"
++        NONE -> "без маски"
++        null, "" -> "маска"
++        else -> id ?: "маска"
++    }
++
++    /**
++     * Builds the same DNS-query decoy as Steer's `_i1_dns`: a standard query
++     * for a popular hostname, padded with `p` random bytes announced in an
++     * EDNS0 OPT record. `<r 2>` is the DNS transaction id.
++     */
++    internal fun dnsDecoy(random: Random): String {
++        val host = DNS_HOSTS[random.nextInt(DNS_HOSTS.size)]
++        val qname = buildString {
++            for (label in host.split('.')) {
++                append(hex2(label.length))
++                append(label.toByteArray(Charsets.US_ASCII).toHex())
++            }
++            append("00")
++        }
++        val pad = 60 + random.nextInt(121)
++        return "<r 2><b 0x01000001000000000001" + qname +
++            "0000010001000029100000000000" + hex4(pad + 4) + "000c" + hex4(pad) +
++            "><r $pad>"
++    }
++
++    /**
++     * STUN binding request with a random 12-byte transaction id and a
++     * random-length XOR-MAPPED-ADDRESS attribute, same shape as Steer's
++     * `_i1_stun`.
++     */
++    internal fun stunDecoy(random: Random): String {
++        val payload = (4 + random.nextInt(5)) * 4
++        return "<b 0x0001" + hex4(payload + 4) + "2112a442><r 12><b 0x8022" +
++            hex4(payload) + randomAlnum(random, payload) + ">"
++    }
++
++    /**
++     * A complete SIP OPTIONS request with fresh branch/tag/Call-ID values,
++     * hex-encoded - Steer's `_i1_sip`.
++     */
++    internal fun sipDecoy(random: Random): String {
++        val host = DNS_HOSTS[random.nextInt(DNS_HOSTS.size)]
++        val text = buildString {
++            append("OPTIONS sip:$host SIP/2.0\r\n")
++            append("Via: SIP/2.0/UDP 192.168.${random.nextInt(256)}.${2 + random.nextInt(253)}:5060;")
++            append("branch=z9hG4bK").append(randomAlnum(random, 10)).append("\r\n")
++            append("From: <sip:").append(randomAlnum(random, 8)).append("@").append(host).append(">;tag=")
++            append(100000 + random.nextInt(900000)).append("\r\n")
++            append("To: <sip:$host>\r\n")
++            append("Call-ID: ").append(randomAlnum(random, 16)).append("@").append(host).append("\r\n")
++            append("CSeq: ").append(1000 + random.nextInt(9000)).append(" OPTIONS\r\n")
++            append("Max-Forwards: 70\r\n")
++            append("User-Agent: PJSIP/2.13\r\n")
++            append("Content-Length: 0\r\n")
++            append("\r\n")
++        }
++        return "<b 0x" + text.toByteArray(Charsets.UTF_8).toHex() + ">"
++    }
++
++    private fun randomAlnum(random: Random, length: Int): String =
++        buildString { repeat(length) { append(ALPHABET[random.nextInt(ALPHABET.size)]) } }
++
++    private fun ByteArray.toHex(): String = joinToString("") { hex2(it.toInt() and 0xff) }
++
++    private fun hex2(value: Int): String = String.format(Locale.ROOT, "%02x", value and 0xff)
++
++    private fun hex4(value: Int): String = String.format(Locale.ROOT, "%04x", value and 0xffff)
++}
++
++/**
++ * Cloudflare WARP's public anycast address pools and ports, copied from
++ * Steer's `ST_WARP_POOLS` / `ST_WARP_PORTS` / `ST_WARP_PORTS_EXT`.
++ *
++ * WARP answers the same account on every anycast address, so these differ
++ * only in which IP/port pair the handshake is aimed at - and that pair is
++ * exactly what a middlebox can throttle while leaving the rest alone. Steer
++ * scans the published /24s plus random hosts instead of trusting a single
++ * `engage.cloudflareclient.com` answer; this app has to do the same because
++ * the whole point of the tuner is to find a pair that survives the current
++ * network's DPI.
++ */
++object WarpEndpointPool {
++    /** The /24 blocks Cloudflare publishes for WARP, in Steer's order. */
++    val POOLS: List<String> = listOf(
++        "188.114.96.", "188.114.97.", "188.114.98.", "188.114.99.",
++        "162.159.192.", "162.159.193.", "162.159.195.",
++        "8.34.70.", "8.34.146.", "8.39.214.", "8.39.204.",
++        "8.6.112.", "8.35.211.", "8.39.125.", "8.47.69."
++    )
++
++    /** Steer's main WARP ports; 2408 is Cloudflare's default WireGuard port. */
++    const val DEFAULT_PORT = 2408
++    val BASE_PORTS: List<Int> = listOf(2408, 500, 1701, 4500, 987)
++    val ALT_PORTS: List<Int> = listOf(500, 4500, 1701, 987)
++
++    /**
++     * A spread of Steer's 50 extended ports. Testing all fifty on a phone
++     * would mean dozens of tunnel handshakes for a case that is already rare;
++     * these keep the spread (low ports, mid-range, high) while bounding the
++     * worst-case run time.
++     */
++    val EXTRA_PORTS: List<Int> = listOf(854, 880, 894, 943, 988, 1070, 2506, 5279, 8854)
++
++    /** `.1` of every pool - Steer always tries these first. */
++    fun knownHosts(): List<String> = POOLS.map { it + "1" }
++
++    /** Fresh random hosts inside the published /24s, like Steer's `_awg_rand_hosts`. */
++    fun randomHosts(random: Random, count: Int): List<String> =
++        buildList {
++            repeat(count) {
++                val pool = POOLS[random.nextInt(POOLS.size)]
++                add(pool + (2 + random.nextInt(253)))
++            }
++        }.distinct()
++}
++
++/**
++ * One batch of candidates that share a mask and belong to the same stage of
++ * the scan. [group] ties stages together: the tuner probes every stage of a
++ * group first, then verifies the fastest survivors once. That mirrors Steer,
++ * which scans a pool of entry points and only then full-checks the best
++ * three (`_st_warp_scan1` -> `_st_warp_from_pool`).
++ */
++data class WarpScanStage(
++    val group: Int,
++    val label: String,
++    val mask: WarpMask,
++    val candidates: List<AwgObfuscation>
++)
++
++/** A candidate that survived the full verification pass. */
++data class WarpVerifiedCandidate(
++    val obfuscation: AwgObfuscation,
++    val latencyMs: Int,
++    val exit: WarpExit?
++)
++
++/**
++ * Builds the Steer-style scan plan and ranks what comes back.
++ *
++ * Plan shape (worst case, every stage is skipped as soon as a group yields a
++ * verified winner):
++ *  1. the saved/current profile, so an already-working setup is confirmed;
++ *  2. Cloudflare's `.1` addresses plus random hosts on 2408;
++ *  3. the other main WARP ports (500/4500/1701/987) on the nearest addresses;
++ *  4. a spread of Steer's extended ports;
++ *  5. each remaining I1 mask on a quick endpoint set;
++ *  6. two alternate junk sizes as the last resort.
++ *
++ * Group 0 contains stages 1-4: all of them are scanned before the first
++ * verification, so the tuner can compare the whole main pool instead of
++ * stopping at the first endpoint that happens to answer.
++ */
++object WarpAutotunePlanner {
++    /** Hard cap so a heavily filtered network cannot turn a tap into a 10-minute run. */
++    const val MAX_CANDIDATES = 120
++
++    fun plan(
++        current: AwgObfuscation,
++        accountEndpoint: String,
++        random: Random = Random.Default
++    ): List<WarpScanStage> {
++        val masks = WarpMasks.build(random)
++        val primary = masks.first()
++        // Keep the exact saved I1 if it is not one of the catalog masks (an
++        // older tuned profile, or a value that came from somewhere else).
++        val currentMask = masks.firstOrNull { it.id == current.maskId && it.i1 == current.i1 }
++            ?: masks.firstOrNull { it.i1 == current.i1 }
++            ?: WarpMask("current", "Текущая маска", current.i1)
++        val currentEndpoint = current.endpoint
++            ?.takeIf { WarpAccount.isLiteralIpEndpoint(it) }
++            ?: accountEndpoint.takeIf { WarpAccount.isLiteralIpEndpoint(it) }
++            ?: WarpAccount.DEFAULT_ENDPOINT
++
++        val known = WarpEndpointPool.knownHosts()
++        val randomHosts = WarpEndpointPool.randomHosts(random, 12)
++        val seen = mutableSetOf<String>()
++
++        fun candidate(
++            endpoint: String,
++            mask: WarpMask,
++            junk: AwgObfuscation = current
++        ): AwgObfuscation? {
++            if (!WarpAccount.isLiteralIpEndpoint(endpoint)) return null
++            val key = "$endpoint|${mask.id}|${junk.jc}/${junk.jmin}/${junk.jmax}"
++            if (!seen.add(key)) return null
++            return AwgObfuscation(
++                jc = junk.jc,
++                jmin = junk.jmin,
++                jmax = junk.jmax,
++                i1 = mask.i1,
++                endpoint = endpoint,
++                maskId = mask.id
++            )
++        }
++
++        val stages = mutableListOf<WarpScanStage>()
++        var group = 0
++
++        // 1. The current profile, on its own saved endpoint (if any).
++        stages += WarpScanStage(
++            group, "Текущая связка", currentMask,
++            listOfNotNull(candidate(currentEndpoint, currentMask, current))
++        )
++
++        // 2. The main pool: every published /24's .1 plus a few random hosts,
++        //    on Cloudflare's default port. Steer does exactly this first.
++        val main = buildList {
++            add(currentEndpoint)
++            known.forEach { add("$it:${WarpEndpointPool.DEFAULT_PORT}") }
++            randomHosts.take(4).forEach { add("$it:${WarpEndpointPool.DEFAULT_PORT}") }
++        }.mapNotNull { candidate(it, primary) }
++        stages += WarpScanStage(group, "Основные адреса WARP", primary, main)
++
++        // 3. Other main ports on the addresses closest to us (the current
++        //    endpoint and the first pools). A port block often hits only one
++        //    port, so this is Steer's "основные порты" fallback.
++        val portHosts = (
++            listOfNotNull(currentEndpoint.substringBeforeLast(':').takeIf { !it.contains(':') }) +
++                known.take(4)
++            ).distinct().take(4)
++        val otherPorts = buildList {
++            portHosts.forEach { host ->
++                WarpEndpointPool.ALT_PORTS.forEach { port -> add("$host:$port") }
++            }
++        }.mapNotNull { candidate(it, primary) }
++        stages += WarpScanStage(group, "Другие порты WARP", primary, otherPorts)
++
++        // 4. A spread of Steer's extended port list.
++        val extraPorts = buildList {
++            known.take(2).forEach { host ->
++                WarpEndpointPool.EXTRA_PORTS.take(6).forEach { port -> add("$host:$port") }
++            }
++        }.mapNotNull { candidate(it, primary) }
++        stages += WarpScanStage(group, "Запасные порты WARP", primary, extraPorts)
++
++        // 5. Mask rotation. Every mask gets a small, quick endpoint set: the
++        //    point is to change the pre-handshake shape, not to rescan the
++        //    whole pool for the sixth time.
++        masks.drop(1).forEach { mask ->
++            group++
++            val quick = buildList {
++                add(currentEndpoint)
++                known.take(4).forEach { add("$it:${WarpEndpointPool.DEFAULT_PORT}") }
++                randomHosts.drop(4).take(3).forEach { add("$it:${WarpEndpointPool.DEFAULT_PORT}") }
++                add("${known.first()}:500")
++            }.mapNotNull { candidate(it, mask) }
++            stages += WarpScanStage(group, "Маска ${mask.label}", mask, quick)
++        }
++
++        // 6. Alternate junk sizes, only after every mask failed. The proven
++        //    default stays first; these are the two shapes the old fixed
++        //    tuner also carried.
++        val junkShapes = listOf(
++            current.copy(jc = 4, jmin = 40, jmax = 70),
++            current.copy(jc = 8, jmin = 64, jmax = 128)
++        )
++        junkShapes.forEach { shape ->
++            group++
++            val quick = buildList {
++                known.take(4).forEach { add("$it:${WarpEndpointPool.DEFAULT_PORT}") }
++                randomHosts.drop(7).take(2).forEach { add("$it:${WarpEndpointPool.DEFAULT_PORT}") }
++            }.mapNotNull { candidate(it, primary, shape) }
++            stages += WarpScanStage(
++                group,
++                "Другой размер мусора: jc ${shape.jc}, ${shape.jmin}–${shape.jmax}",
++                primary,
++                quick
++            )
++        }
++
++        if (stages.sumOf { it.candidates.size } <= MAX_CANDIDATES) return stages
++
++        // Keep the plan's priority order and cut only from the tail.
++        val trimmed = mutableListOf<WarpScanStage>()
++        var budget = MAX_CANDIDATES
++        for (stage in stages) {
++            if (budget <= 0) break
++            val take = minOf(stage.candidates.size, budget)
++            if (take > 0) {
++                trimmed += stage.copy(candidates = stage.candidates.take(take))
++                budget -= take
++            }
++        }
++        return trimmed
++    }
++
++    /** The fastest survivors worth a full sustained + exit-country check. */
++    fun finalists(reachable: List<Pair<AwgObfuscation, Int>>, limit: Int): List<Pair<AwgObfuscation, Int>> =
++        reachable.sortedBy { it.second }.take(limit)
++
++    /**
++     * Picks the best verified candidate: a known non-Russian exit first, then
++     * an unknown exit, then the lowest latency. Russian exits are never
++     * returned - traffic goes through them, but the sites WARP is for stay
++     * blocked (Steer's `_st_warp_is_ru` does the same).
++     */
++    fun best(verified: List<WarpVerifiedCandidate>): WarpVerifiedCandidate? =
++        verified.filterNot { it.exit?.isRussia == true }
++            .minWithOrNull(compareBy({ if (it.exit == null) 1 else 0 }, { it.latencyMs }))
++}
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscation.kt b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscation.kt
+index 7daaec8eccd00412305a231581118c031abcbe54..a477266388bc204f5e055c0ece789e06cbb056ea 100644
+--- a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscation.kt
++++ b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscation.kt
+@@ -26,6 +26,12 @@ import org.json.JSONObject
+  * work on (null = use the account's own endpoint). [tunedLatencyMs] is the
+  * probe latency recorded when a tuner run selected this profile (null for
+  * the built-in default), shown in the UI as "подобранные · N мс".
++ *
++ * [maskId] names the I1 shape from [WarpMasks] that was selected ("quic",
++ * "dns", "stun", ...), so the UI and later tuning runs can show and re-use
++ * it. [colo]/[country]/[city]/[exitIp] are the exit node Cloudflare reported
++ * for this exact endpoint during verification; they are informational and
++ * let the tuner avoid Russian colos (see [WarpExit.isRussia]).
+  */
+ data class AwgObfuscation(
+     val jc: Int,
+@@ -33,8 +39,24 @@ data class AwgObfuscation(
+     val jmax: Int,
+     val i1: String?,
+     val endpoint: String? = null,
+-    val tunedLatencyMs: Int? = null
++    val tunedLatencyMs: Int? = null,
++    val maskId: String? = null,
++    val colo: String? = null,
++    val country: String? = null,
++    val city: String? = null,
++    val exitIp: String? = null
+ ) {
++    /** Exit metadata as one object, or null when the profile has none. */
++    val exit: WarpExit?
++        get() = WarpExit(colo, country, city, exitIp).takeIf { it.hasData }
++
++    fun withExit(value: WarpExit?): AwgObfuscation = copy(
++        colo = value?.colo,
++        country = value?.country,
++        city = value?.city,
++        exitIp = value?.ip
++    )
++
+     fun toAwgParameters(): AwgParameters = AwgParameters(
+         jc = jc, jmin = jmin, jmax = jmax,
+         // Never touch the real WireGuard packets - see the class doc.
+@@ -48,6 +70,11 @@ data class AwgObfuscation(
+         if (!i1.isNullOrBlank()) put("i1", i1)
+         if (!endpoint.isNullOrBlank()) put("endpoint", endpoint)
+         if (tunedLatencyMs != null) put("tunedLatencyMs", tunedLatencyMs)
++        if (!maskId.isNullOrBlank()) put("maskId", maskId)
++        if (!colo.isNullOrBlank()) put("colo", colo)
++        if (!country.isNullOrBlank()) put("country", country)
++        if (!city.isNullOrBlank()) put("city", city)
++        if (!exitIp.isNullOrBlank()) put("exitIp", exitIp)
+     }.toString()
+ 
+     companion object {
+@@ -59,7 +86,12 @@ data class AwgObfuscation(
+                 jmax = j.getInt("jmax"),
+                 i1 = j.optString("i1").takeIf { it.isNotBlank() },
+                 endpoint = j.optString("endpoint").takeIf { it.isNotBlank() },
+-                tunedLatencyMs = if (j.has("tunedLatencyMs")) j.getInt("tunedLatencyMs") else null
++                tunedLatencyMs = if (j.has("tunedLatencyMs")) j.getInt("tunedLatencyMs") else null,
++                maskId = j.optString("maskId").takeIf { it.isNotBlank() },
++                colo = j.optString("colo").takeIf { it.isNotBlank() },
++                country = j.optString("country").takeIf { it.isNotBlank() },
++                city = j.optString("city").takeIf { it.isNotBlank() },
++                exitIp = j.optString("exitIp").takeIf { it.isNotBlank() }
+             )
+         }.getOrNull()
+     }
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationStore.kt b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationStore.kt
+index 68b9394eb878c4b2aca2b9503ec705379223b879..3d0ec233a9786b0b8d743ce0d8a39bef22b84464 100644
+--- a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationStore.kt
++++ b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationStore.kt
+@@ -51,16 +51,41 @@ class WarpObfuscationStore @Inject constructor(@ApplicationContext private val c
+     /** The saved profile for the current network, or the built-in default. */
+     fun currentOrDefault(): AwgObfuscation = load() ?: WarpAccount.DEFAULT_OBFUSCATION
+ 
+-    fun save(networkKey: String, obf: AwgObfuscation) {
+-        prefs.edit().putString(key(networkKey), obf.toJson()).apply()
++    fun save(networkKey: String, obf: AwgObfuscation) = saveCandidates(networkKey, listOf(obf))
++
++    /**
++     * Saves the winner plus the other verified profiles from the same run.
++     * The first entry is the active one ([load] reads it); the rest are kept
++     * so the UI can say how many alternatives were found, and so a future
++     * Steer-style "switch to the next live tunnel" step doesn't have to
++     * rescan the whole Cloudflare pool.
++     */
++    fun saveCandidates(networkKey: String, candidates: List<AwgObfuscation>) {
++        if (candidates.isEmpty()) return
++        val json = JSONArray().apply { candidates.forEach { put(it.toJson()) } }
++        prefs.edit()
++            .putString(key(networkKey), candidates.first().toJson())
++            .putString(poolKey(networkKey), json.toString())
++            .apply()
++    }
++
++    /** All verified profiles saved for [networkKey], active one first. */
++    fun loadCandidates(networkKey: String = currentNetworkKey()): List<AwgObfuscation> {
++        val raw = prefs.getString(poolKey(networkKey), null) ?: return emptyList()
++        return runCatching {
++            val array = JSONArray(raw)
++            (0 until array.length()).mapNotNull { index -> AwgObfuscation.fromJson(array.getString(index)) }
++        }.getOrDefault(emptyList())
+     }
+ 
+     fun clear(networkKey: String = currentNetworkKey()) {
+-        prefs.edit().remove(key(networkKey)).apply()
++        prefs.edit().remove(key(networkKey)).remove(poolKey(networkKey)).apply()
+     }
+ 
+     private fun key(networkKey: String) = "obf:$networkKey"
+ 
++    private fun poolKey(networkKey: String) = "obf-pool:$networkKey"
++
+     companion object {
+         private const val PREFS = "omnivpn_obfuscation"
+         private const val KEY_DEFAULT = "default"
+diff --git a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationTuner.kt b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationTuner.kt
+index eda109e860ec8a542b56d0a4d861fa58cb27288e..a1c287d620e7e75056fa12d6ad2b4558727fa284 100644
+--- a/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationTuner.kt
++++ b/app/src/main/java/com/betalgezia/omnivpn/vpn/WarpObfuscationTuner.kt
+@@ -4,52 +4,73 @@ import android.content.Context
+ import dagger.hilt.android.qualifiers.ApplicationContext
+ import javax.inject.Inject
+ import javax.inject.Singleton
++import kotlin.random.Random
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.channels.Channel
+ import kotlinx.coroutines.flow.Flow
+-import kotlinx.coroutines.flow.flow
++import kotlinx.coroutines.flow.buffer
++import kotlinx.coroutines.flow.channelFlow
+ import kotlinx.coroutines.flow.flowOn
+ 
+ /** One line in the tuner's rolling log: a candidate and its probe result. */
+-data class TuneLog(val candidate: AwgObfuscation, val latencyMs: Int?)
++data class TuneLog(
++    val candidate: AwgObfuscation,
++    val latencyMs: Int?,
++    val detail: String? = null
++)
+ 
+ /** UI-facing state of an obfuscation-tuning run. */
+ sealed interface TuneState {
+     data object Idle : TuneState
+-    data class Running(val step: Int, val total: Int, val log: List<TuneLog>, val okCount: Int) : TuneState
+-    data class Found(val best: AwgObfuscation, val latencyMs: Int, val okCount: Int, val total: Int) : TuneState
++
++    data class Running(
++        val stage: String,
++        val step: Int,
++        val total: Int,
++        val log: List<TuneLog>,
++        val okCount: Int,
++        val mask: String? = null
++    ) : TuneState
++
++    data class Found(
++        val best: AwgObfuscation,
++        val latencyMs: Int,
++        val okCount: Int,
++        val total: Int,
++        val exit: WarpExit? = null,
++        val alternatives: List<AwgObfuscation> = emptyList()
++    ) : TuneState
++
+     data class NotFound(val total: Int) : TuneState
+ }
+ 
+ /**
+- * Manual obfuscation autotuner for WARP. Walks a fixed, ordered list of
+- * junk/decoy shapes across a few Cloudflare anycast endpoints, probing each
+- * as a real (TUN-less) AmneziaWG-over-WARP session through [NodeHealthChecker]
+- * - the same probe the "find working endpoint" scanner uses - and picks the
+- * fastest shape that actually passes traffic.
++ * Steer-style WARP autotuner.
+  *
+- * Design choices (see the September 2026 handoff `awg_autotune.md`, adapted):
+- *  - Only Jc/Jmin/Jmax and the i1 decoy are varied; s1-s4/h1-h4 stay pinned
+- *    (see [AwgObfuscation]) so every candidate is still a valid vanilla-WARP
+- *    client. A malformed decoy just makes that one candidate fail to build
+- *    and is reported as a miss, never a crash.
+- *  - Candidate #1 is the current built-in default on the saved endpoint, so
+- *    an already-working setup is confirmed on the first probe.
+- *  - Candidates are probed strictly one at a time. Every candidate reuses the
+- *    same WARP account/keys, so overlapping sessions to Cloudflare with
+- *    identical keys could interfere - and there is only one sing-box engine
+- *    process-wide anyway (see [SingBoxEngine]).
+- *  - Tuning requires the VPN to be disconnected, for that same single-engine
+- *    reason - the caller gates this (canTestNow). The handoff imagined probing
+- *    while connected; this architecture cannot, so that was dropped.
++ * Zapret Manager's Steer does not trust one hardcoded WARP endpoint. Its
++ * "с проверкой связи" mode walks Cloudflare's published anycast pools,
++ * tries the non-default ports when the default one is silent, rotates the
++ * I1 decoy mask when even live-looking endpoints fail, and keeps only the
++ * combination that carries real traffic through a non-Russian exit
++ * (`_st_warp_scan` in ZapretManager_LuCI.sh). This class mirrors that:
+  *
+- * Each candidate is checked with [NodeHealthChecker.checkSustained]: one probe
+- * tunnel is held open ~18s and traffic is tested twice, so a shape that passes
+- * the handshake but goes silent ~15s in (WARP's characteristic DPI death - see
+- * the notes on WarpAccount.DEFAULT_OBFUSCATION) is rejected rather than chosen.
+- * Dead shapes still fail fast on the first probe and never pay the hold, so a
+- * run's length scales with how many candidates actually survive the handshake -
+- * on a network where WARP is heavily blocked (the case this feature is for),
+- * few do, so few holds are paid.
++ *  - [WarpAutotunePlanner] builds the same kind of pool: current setup,
++ *    Cloudflare /24s (`.1` plus random hosts), ports 2408/500/4500/1701/987,
++ *    a spread of the extended port list, then the I1 masks from [WarpMasks].
++ *  - [NodeHealthChecker.checkWarpBatch] probes a whole stage in one engine run
++ *    and does a real HTTPS request through each candidate - not a TCP connect
++ *    or a ping. Only live traffic counts.
++ *  - Survivors are re-checked after an 18s hold (WARP's "handshake passes,
++ *    tunnel dies" DPI failure) and asked for their Cloudflare exit
++ *    (`speed.cloudflare.com/meta`). Russian exits are discarded, same as
++ *    Steer's `DME SVX LED KJA REN OVB KZN AER VVO` list.
++ *  - The fastest surviving non-RU combination wins; the next few are saved
++ *    as fallbacks for the UI.
++ *
++ * The run is manual (the Settings sheet's "Подобрать параметры" button) and
++ * requires the VPN to be disconnected, because this app has exactly one
++ * sing-box engine (see [SingBoxEngine]) - the same constraint every other
++ * probe has.
+  */
+ @Singleton
+ class WarpObfuscationTuner @Inject constructor(
+@@ -57,75 +78,160 @@ class WarpObfuscationTuner @Inject constructor(
+     private val healthChecker: NodeHealthChecker,
+     private val store: WarpObfuscationStore
+ ) {
+-    fun tune(account: WarpAccount, includeIpv6: Boolean): Flow<TuneState> = flow {
+-        val candidates = buildCandidates(account).take(MAX_CANDIDATES)
+-        val successes = mutableListOf<Pair<AwgObfuscation, Int>>()
++    fun tune(account: WarpAccount, includeIpv6: Boolean): Flow<TuneState> = channelFlow {
++        val current = store.load(store.currentNetworkKey()) ?: WarpAccount.DEFAULT_OBFUSCATION
++        val stages = WarpAutotunePlanner.plan(
++            current = current,
++            accountEndpoint = account.endpoint,
++            random = Random(System.currentTimeMillis())
++        )
++        val total = stages.sumOf { it.candidates.size }
++
++        var step = 0
++        var reachableCount = 0
+         val log = ArrayDeque<TuneLog>()
++        var nextId = 1L
++
++        suspend fun publish(stage: String, mask: String?) {
++            send(TuneState.Running(stage, step, total, log.toList(), reachableCount, mask))
++        }
+ 
+-        candidates.forEachIndexed { index, obf ->
+-            val probeAccount = account.copy(endpoint = obf.endpoint ?: account.endpoint)
+-            val node = probeAccount.toNode(includeIpv6 = includeIpv6, obfuscation = obf)
+-                .copy(id = index + 1L, name = "tune-${index + 1}")
+-            // Sustained probe: pass only if traffic still flows after the hold,
+-            // so a shape that dies ~15s in is a miss, not the winner.
+-            val health = healthChecker.checkSustained(
+-                node,
+-                firstTimeoutMs = CANDIDATE_TIMEOUT_MS,
+-                secondTimeoutMs = CANDIDATE_TIMEOUT_MS
+-            )
++        suspend fun record(candidate: AwgObfuscation, health: NodeHealth, detail: String? = null): Int? {
+             val ms = (health as? NodeHealth.Reachable)?.latencyMs?.toInt()
+-            if (ms != null) successes += obf.copy(tunedLatencyMs = ms) to ms
+-            log.addFirst(TuneLog(obf, ms))
++            step++
++            if (ms != null) reachableCount++
++            log.addFirst(TuneLog(candidate, ms, detail ?: failureDetail(health)))
+             while (log.size > LOG_LINES) log.removeLast()
+-            emit(TuneState.Running(index + 1, candidates.size, log.toList(), successes.size))
++            return ms
+         }
+ 
+-        val best = successes.minByOrNull { it.second }
+-        emit(
+-            if (best != null) TuneState.Found(best.first, best.second, successes.size, candidates.size)
+-            else TuneState.NotFound(candidates.size)
++        // Group 0 is the main pool (current profile + addresses + ports): all
++        // of it is scanned before anything is verified, so the winner is the
++        // fastest of the pool rather than the first one that answers. Every
++        // later group is one mask or junk shape; if it produces a verified
++        // winner there is no reason to try the rest.
++        for ((_, groupStages) in stages.groupBy { it.group }.toSortedMap()) {
++            val reachable = mutableListOf<Pair<AwgObfuscation, Int>>()
++
++            for (stage in groupStages) {
++                publish(stage.label, stage.mask.label)
++                val byId = mutableMapOf<Long, AwgObfuscation>()
++                val nodes = stage.candidates.map { candidate ->
++                    val id = nextId++
++                    byId[id] = candidate
++                    account.copy(endpoint = candidate.endpoint ?: account.endpoint)
++                        .toNode(includeIpv6 = includeIpv6, obfuscation = candidate)
++                        .copy(id = id, name = candidate.endpoint ?: account.endpoint)
++                }
++                healthChecker.checkWarpBatch(
++                    nodes = nodes,
++                    timeoutMs = SCAN_TIMEOUT_MS,
++                    concurrency = SCAN_CONCURRENCY
++                ) { result ->
++                    val candidate = byId[result.node.id] ?: return@checkWarpBatch
++                    val ms = record(candidate, result.health)
++                    if (ms != null) reachable += candidate to ms
++                    publish(stage.label, stage.mask.label)
++                }
++            }
++
++            if (reachable.isEmpty()) continue
++
++            val finalists = WarpAutotunePlanner.finalists(reachable, VERIFY_LIMIT)
++            publish(VERIFY_STAGE, null)
++            val byId = mutableMapOf<Long, AwgObfuscation>()
++            val nodes = finalists.map { (candidate, _) ->
++                val id = nextId++
++                byId[id] = candidate
++                account.copy(endpoint = candidate.endpoint ?: account.endpoint)
++                    .toNode(includeIpv6 = includeIpv6, obfuscation = candidate)
++                    .copy(id = id, name = candidate.endpoint ?: account.endpoint)
++            }
++            val verified = mutableListOf<WarpVerifiedCandidate>()
++
++            healthChecker.checkWarpBatch(
++                nodes = nodes,
++                timeoutMs = VERIFY_TIMEOUT_MS,
++                concurrency = VERIFY_LIMIT,
++                holdMs = SUSTAIN_HOLD_MS,
++                fetchExit = true
++            ) { result ->
++                val candidate = byId[result.node.id] ?: return@checkWarpBatch
++                val ms = (result.health as? NodeHealth.Reachable)?.latencyMs?.toInt()
++                step++
++                if (ms != null) {
++                    val exit = result.exit
++                    if (exit?.isRussia == true) {
++                        log.addFirst(TuneLog(candidate, ms, "российский узел ${exit.label}"))
++                    } else {
++                        val saved = candidate.withExit(exit).copy(tunedLatencyMs = ms)
++                        verified += WarpVerifiedCandidate(saved, ms, exit)
++                        log.addFirst(
++                            TuneLog(
++                                candidate = saved,
++                                latencyMs = ms,
++                                detail = exit?.label?.takeIf { it.isNotBlank() } ?: "трафик идёт"
++                            )
++                        )
++                    }
++                } else {
++                    log.addFirst(TuneLog(candidate, null, failureDetail(result.health)))
++                }
++                while (log.size > LOG_LINES) log.removeLast()
++                publish(VERIFY_STAGE, null)
++            }
++
++            val best = WarpAutotunePlanner.best(verified)
++            if (best != null) {
++                val alternatives = verified
++                    .filter { it.obfuscation != best.obfuscation }
++                    .sortedBy { it.latencyMs }
++                    .map { it.obfuscation }
++                    .take(MAX_ALTERNATIVES)
++                send(
++                    TuneState.Found(
++                        best = best.obfuscation,
++                        latencyMs = best.latencyMs,
++                        okCount = verified.size,
++                        total = total,
++                        exit = best.exit,
++                        alternatives = alternatives
++                    )
++                )
++                return@channelFlow
++            }
++        }
++
++        send(TuneState.NotFound(total))
++    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.Default)
++
++    fun apply(obf: AwgObfuscation, alternatives: List<AwgObfuscation> = emptyList()) =
++        store.saveCandidates(
++            store.currentNetworkKey(),
++            (listOf(obf) + alternatives).take(MAX_ALTERNATIVES + 1)
+         )
+-    }.flowOn(Dispatchers.Default)
+ 
+-    fun apply(obf: AwgObfuscation) = store.save(store.currentNetworkKey(), obf)
+     fun reset() = store.clear()
+ 
+-    private fun buildCandidates(account: WarpAccount): List<AwgObfuscation> {
+-        val endpoints = topEndpoints(account)
+-        return endpoints.flatMap { ep -> SHAPES.map { it.copy(endpoint = ep) } }
+-    }
+-
+-    private fun topEndpoints(account: WarpAccount): List<String> {
+-        val primary = account.endpoint
+-        val extras = WarpEndpoints.CANDIDATES.filter { it != primary }
+-        return (listOf(primary) + extras).distinct().take(MAX_ENDPOINTS)
++    private fun failureDetail(health: NodeHealth): String? = when (health) {
++        is NodeHealth.Unreachable -> health.reason
++        NodeHealth.Unknown -> "нет ответа"
++        NodeHealth.Checking -> null
++        is NodeHealth.Reachable -> null
+     }
+ 
+     private companion object {
+-        const val MAX_CANDIDATES = 15
+-        const val MAX_ENDPOINTS = 3
+-        const val CANDIDATE_TIMEOUT_MS = 5000
+-        const val LOG_LINES = 4
+-
+-        // A QUIC-initial-shaped decoy whose connection-id/payload is fresh
+-        // random each handshake (`<r>` is generated by sing-box): unlike the
+-        // proven static blob, this isn't byte-identical to the one many
+-        // AmneziaWG+WARP users copy from the same public guides, so it's less
+-        // exposed to being fingerprinted by that exact blob. 0xc0 = QUIC long
+-        // header (initial), 0x00000001 = QUIC v1, 0x08 = 8-byte DCID.
+-        const val FRESH_QUIC_I1 = "<b 0xc00000000108><r 700>"
+-
+-        // Fixed, ordered shapes - NOT a combinatorial sweep. #1 is the current
+-        // built-in default (see WarpAccount.DEFAULT_OBFUSCATION); jmax stays
+-        // <= 1280 (MTU) and jc <= 10 so the junk burst never delays the real
+-        // handshake much. The i1 for the first two reuses the proven blob.
+-        val SHAPES: List<AwgObfuscation> = listOf(
+-            AwgObfuscation(jc = 3, jmin = 64, jmax = 128, i1 = WarpAccount.DEFAULT_OBFUSCATION.i1),
+-            AwgObfuscation(jc = 4, jmin = 40, jmax = 70, i1 = WarpAccount.DEFAULT_OBFUSCATION.i1),
+-            AwgObfuscation(jc = 4, jmin = 100, jmax = 200, i1 = FRESH_QUIC_I1),
+-            AwgObfuscation(jc = 5, jmin = 100, jmax = 200, i1 = FRESH_QUIC_I1),
+-            AwgObfuscation(jc = 3, jmin = 16, jmax = 48, i1 = FRESH_QUIC_I1),
+-            AwgObfuscation(jc = 8, jmin = 64, jmax = 128, i1 = null)
+-        )
++        const val SCAN_TIMEOUT_MS = 5000
++        const val VERIFY_TIMEOUT_MS = 8000
++        const val SCAN_CONCURRENCY = 8
++        // How many fastest survivors get the 18s hold + exit-country check.
++        // Steer also full-checks only the best few, not every live point.
++        const val VERIFY_LIMIT = 5
++        // Same hold as NodeHealthChecker.checkSustained: past WARP's observed
++        // "handshake ok, then silent after ~15s" failure.
++        const val SUSTAIN_HOLD_MS = 18_000L
++        const val MAX_ALTERNATIVES = 3
++        const val LOG_LINES = 5
++        const val VERIFY_STAGE = "Проверяем трафик и узел выхода"
+     }
+ }
+diff --git a/app/src/test/java/com/betalgezia/omnivpn/vpn/WarpAutotuneTest.kt b/app/src/test/java/com/betalgezia/omnivpn/vpn/WarpAutotuneTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab61bb91180f2d41b8762de520d85420f3014c5e
+--- /dev/null
++++ b/app/src/test/java/com/betalgezia/omnivpn/vpn/WarpAutotuneTest.kt
+@@ -0,0 +1,199 @@
++package com.betalgezia.omnivpn.vpn
++
++import kotlin.random.Random
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertNotNull
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++import org.json.JSONObject
++
++class WarpAutotuneTest {
++
++    private fun awg(
++        i1: String? = WarpMasks.FRESH_QUIC_I1,
++        endpoint: String? = "188.114.96.1:2408",
++        maskId: String? = WarpMasks.QUIC_FRESH
++    ) = AwgObfuscation(jc = 3, jmin = 64, jmax = 128, i1 = i1, endpoint = endpoint, maskId = maskId)
++
++    // ---- Mask catalog -----------------------------------------------------
++
++    @Test
++    fun masksStartWithTheProvenQuicShapeAndStayUnique() {
++        val masks = WarpMasks.build(Random(1))
++        assertEquals(WarpMasks.QUIC, masks.first().id)
++        assertEquals(WarpAccount.DEFAULT_OBFUSCATION.i1, masks.first().i1)
++        assertEquals(masks.size, masks.map { it.id }.distinct().size)
++        assertTrue(masks.any { it.id == WarpMasks.DNS })
++        assertTrue(masks.any { it.id == WarpMasks.STUN })
++        assertTrue(masks.any { it.id == WarpMasks.ICLOUD })
++        assertTrue(masks.any { it.id == WarpMasks.SIP })
++        assertTrue(masks.any { it.id == WarpMasks.NONE && it.i1 == null })
++    }
++
++    @Test
++    fun everyMaskUsesOnlySingBoxSpecialPacketTokens() {
++        // sing-box's AmneziaWG I1 parser accepts a sequence of <b 0x...> and
++        // <r N> tokens. A stray byte outside a token makes sing-box reject the
++        // whole probe config, which would look like "every endpoint is dead".
++        val anyToken = Regex("<(b 0x[0-9a-f]+|r [0-9]+)>")
++        for (mask in WarpMasks.build(Random(42))) {
++            val i1 = mask.i1 ?: continue
++            assertTrue(i1.isNotBlank(), "${mask.id} is blank")
++            assertEquals(i1.count { it == '<' }, i1.count { it == '>' }, "${mask.id} has unbalanced tokens")
++            assertTrue(anyToken.replace(i1, "").isEmpty(), "${mask.id} has text outside tokens")
++        }
++    }
++
++    @Test
++    fun dnsStunAndSipDecoysAreWellFormed() {
++        val random = Random(7)
++        val dns = WarpMasks.dnsDecoy(random)
++        assertTrue(dns.startsWith("<r 2><b 0x01000001000000000001"))
++        assertTrue(dns.contains("><r "))
++        assertTrue(dns.endsWith(">"))
++
++        val stun = WarpMasks.stunDecoy(random)
++        assertTrue(stun.startsWith("<b 0x0001"))
++        assertTrue(stun.contains("2112a442><r 12><b 0x8022"))
++
++        val sip = WarpMasks.sipDecoy(random)
++        assertTrue(sip.startsWith("<b 0x4f5054494f4e53")) // "OPTIONS" in hex
++        assertTrue(sip.endsWith(">"))
++    }
++
++    @Test
++    fun freshDecoysDifferBetweenRuns() {
++        // A static public blob is itself a fingerprint - see the class doc.
++        assertTrue(WarpMasks.dnsDecoy(Random(1)) != WarpMasks.dnsDecoy(Random(2)))
++        assertTrue(WarpMasks.sipDecoy(Random(1)) != WarpMasks.sipDecoy(Random(2)))
++    }
++
++    // ---- Scan plan --------------------------------------------------------
++
++    @Test
++    fun planStartsWithTheSavedProfileOnItsSavedEndpoint() {
++        val current = awg(
++            endpoint = "162.159.192.7:500",
++            maskId = WarpMasks.QUIC_FRESH
++        )
++        val stages = WarpAutotunePlanner.plan(current, WarpAccount.DEFAULT_ENDPOINT, Random(1))
++        val first = stages.first()
++        assertEquals("Текущая связка", first.label)
++        assertEquals("162.159.192.7:500", first.candidates.single().endpoint)
++        assertEquals(current.i1, first.candidates.single().i1)
++        assertEquals(WarpMasks.QUIC_FRESH, first.candidates.single().maskId)
++    }
++
++    @Test
++    fun planCoversCloudflarePoolsPortsAndEveryMask() {
++        val stages = WarpAutotunePlanner.plan(WarpAccount.DEFAULT_OBFUSCATION, WarpAccount.DEFAULT_ENDPOINT, Random(7))
++        val all = stages.flatMap { it.candidates }
++
++        assertTrue(all.size <= WarpAutotunePlanner.MAX_CANDIDATES, "plan of ${all.size} exceeds the budget")
++        assertTrue(all.all { WarpAccount.isLiteralIpEndpoint(it.endpoint!!) })
++
++        val ports = all.mapNotNull { it.endpoint?.substringAfterLast(':')?.toIntOrNull() }.toSet()
++        assertTrue(ports.containsAll(listOf(2408, 500, 4500, 1701, 987)), "base ports missing: $ports")
++
++        val masks = stages.map { it.mask.id }.toSet()
++        assertEquals(
++            setOf(
++                WarpMasks.QUIC, WarpMasks.QUIC_FRESH, WarpMasks.DNS,
++                WarpMasks.STUN, WarpMasks.ICLOUD, WarpMasks.SIP, WarpMasks.NONE
++            ),
++            masks
++        )
++
++        // All published pools are represented by their .1 address.
++        val known = WarpEndpointPool.knownHosts()
++        assertTrue(all.any { it.endpoint?.substringBefore(':') == known.first() })
++        assertTrue(all.any { it.endpoint?.substringBefore(':') == known.last() })
++    }
++
++    @Test
++    fun planDeduplicatesEndpointMaskPairs() {
++        val stages = WarpAutotunePlanner.plan(WarpAccount.DEFAULT_OBFUSCATION, WarpAccount.DEFAULT_ENDPOINT, Random(3))
++        val keys = stages.flatMap { stage ->
++            stage.candidates.map { "${it.endpoint}|${it.maskId}|${it.jc}/${it.jmin}/${it.jmax}" }
++        }
++        assertEquals(keys.size, keys.distinct().size)
++    }
++
++    @Test
++    fun planFallsBackToTheDefaultEndpointWhenTheSavedOneIsAHostname() {
++        val current = awg(endpoint = "engage.cloudflareclient.com:2408")
++        val stages = WarpAutotunePlanner.plan(current, "engage.cloudflareclient.com:2408", Random(4))
++        assertTrue(stages.flatMap { it.candidates }.all { WarpAccount.isLiteralIpEndpoint(it.endpoint!!) })
++    }
++
++    @Test
++    fun finalistsKeepOnlyTheFastestFew() {
++        val reachable = listOf(awg(endpoint = "1.1.1.1:2408") to 90, awg(endpoint = "2.2.2.2:2408") to 10, awg(endpoint = "3.3.3.3:2408") to 50)
++        val finalists = WarpAutotunePlanner.finalists(reachable, 2)
++        assertEquals(listOf(10, 50), finalists.map { it.second })
++    }
++
++    // ---- Exit ranking -----------------------------------------------------
++
++    @Test
++    fun russianExitsAreDetectedByCountryOrColo() {
++        assertTrue(WarpExit(colo = "DME", country = "RU").isRussia)
++        assertTrue(WarpExit(colo = "SVO", country = "RU").isRussia)
++        assertTrue(WarpExit(colo = "led", country = null).isRussia)
++        assertFalse(WarpExit(colo = "FRA", country = "DE").isRussia)
++        assertFalse(WarpExit().isRussia)
++    }
++
++    @Test
++    fun bestNeverPicksARussianExit() {
++        val onlyRussian = listOf(
++            WarpVerifiedCandidate(awg(), 10, WarpExit(colo = "DME", country = "RU")),
++            WarpVerifiedCandidate(awg(endpoint = "8.8.8.8:2408"), 20, WarpExit(colo = "LED", country = "RU"))
++        )
++        assertNull(WarpAutotunePlanner.best(onlyRussian))
++    }
++
++    @Test
++    fun bestPrefersAKnownNonRussianExitOverUnknownThenLatency() {
++        val unknownFast = WarpVerifiedCandidate(awg(endpoint = "1.1.1.1:2408"), 10, null)
++        val germanSlower = WarpVerifiedCandidate(awg(endpoint = "2.2.2.2:2408"), 60, WarpExit(colo = "FRA", country = "DE"))
++        val germanFaster = WarpVerifiedCandidate(awg(endpoint = "3.3.3.3:2408"), 40, WarpExit(colo = "FRA", country = "DE"))
++        val russian = WarpVerifiedCandidate(awg(endpoint = "4.4.4.4:2408"), 5, WarpExit(colo = "DME", country = "RU"))
++
++        val best = WarpAutotunePlanner.best(listOf(unknownFast, germanSlower, germanFaster, russian))
++        assertNotNull(best)
++        assertEquals(40, best.latencyMs)
++        assertEquals("3.3.3.3:2408", best.obfuscation.endpoint)
++    }
++
++    // ---- Persistence ------------------------------------------------------
++
++    @Test
++    fun obfuscationJsonRoundTripsMaskAndExitMetadata() {
++        val obf = AwgObfuscation(
++            jc = 3, jmin = 64, jmax = 128, i1 = WarpMasks.ICLOUD_DNS_I1,
++            endpoint = "162.159.193.10:2408", tunedLatencyMs = 42,
++            maskId = WarpMasks.ICLOUD, colo = "FRA", country = "DE",
++            city = "Frankfurt", exitIp = "203.0.113.7"
++        )
++        val parsed = AwgObfuscation.fromJson(obf.toJson())
++        assertEquals(obf, parsed)
++        assertEquals("FRA · DE", parsed?.exit?.label)
++    }
++
++    @Test
++    fun oldProfilesWithoutNewFieldsStillLoad() {
++        val old = JSONObject()
++            .put("jc", 3).put("jmin", 64).put("jmax", 128)
++            .put("i1", WarpMasks.FRESH_QUIC_I1)
++            .put("endpoint", "188.114.97.1:500")
++            .toString()
++        val parsed = AwgObfuscation.fromJson(old)
++        assertNotNull(parsed)
++        assertNull(parsed.maskId)
++        assertNull(parsed.exit)
++        assertEquals("188.114.97.1:500", parsed.endpoint)
++    }
++}
+diff --git a/docs/warp-autotune.md b/docs/warp-autotune.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc15a43f80a18a099c94a274f30dde32a509d027
+--- /dev/null
++++ b/docs/warp-autotune.md
+@@ -0,0 +1,87 @@
++# WARP-обфускация: подбор как в Steer
++
++Документ описывает `WarpObfuscationTuner` и то, как его алгоритм соотносится с
++WARP-сканером Steer из [Zapret Manager](https://github.com/StressOzz/Zapret-Manager).
++
++## Что именно можно перебирать
++
++Cloudflare WARP принимает **обычный WireGuard**. Значит, настоящие handshake- и
++data-пакеты обязаны оставаться байт-в-байт стандартными: `s1-s4` и `h1-h4` менять
++нельзя, иначе Cloudflare молча дропает рукопожатие. В `AwgObfuscation.toAwgParameters()`
++они поэтому прибиты к `0` и `1/2/3/4`.
++
++Остаётся только то, что AmneziaWG отправляет **до** рукопожатия:
++
++- `jc/jmin/jmax` — количество и размер «мусорных» пакетов;
++- `i1` — один decoy-пакет, имитирующий другой протокол (QUIC, DNS, STUN, SIP…).
++
++Именно эту часть Steer и называет маской. Его `AWG_I1_SET="quic2 dns stun icloud sip quic"`
++перебирает формы decoy-пакета, когда ни одна точка входа не проходит проверку.
++
++## Соответствие функциям Steer
++
++| Steer (`ZapretManager_LuCI.sh`) | OmniVPN |
++|---|---|
++| `ST_WARP_POOLS` (15 подсетей `/24`) | `WarpEndpointPool.POOLS` |
++| `_awg_rand_hosts` (`.1` + случайные хосты) | `WarpEndpointPool.knownHosts()` / `randomHosts()` |
++| `ST_WARP_PORTS` (`2408 500 1701 4500 987`) | `WarpEndpointPool.BASE_PORTS` / `ALT_PORTS` |
++| `ST_WARP_PORTS_EXT` (50 запасных портов) | `WarpEndpointPool.EXTRA_PORTS` (8 опорных значений) |
++| `AWG_I1_SET` + `_awg_i1` | `WarpMasks` |
++| `_i1_dns`, `_i1_stun`, `_i1_sip` | `WarpMasks.dnsDecoy()`, `stunDecoy()`, `sipDecoy()` |
++| `_st_warp_scan1` (рукопожатие + трафик + colo) | `NodeHealthChecker.checkWarpBatch()` |
++| `_st_warp_scan` (ротация масок при неудаче) | группы сканирования в `WarpObfuscationTuner` |
++| `_st_warp_is_ru` / `ST_RU_COLOS` | `WarpExit.isRussia` / `WarpExit.RU_COLOS` |
++| `_st_warp_probe` (детект обрыва) | повторный запрос после `holdMs = 18s` |
++| `_cf_meta` (`speed.cloudflare.com/meta`) | `fetchWarpExit()` |
++| ранжирование по потерям/задержке/классу | `WarpAutotunePlanner.best()` |
++
++## Конвейер
++
++1. **План.** `WarpAutotunePlanner.plan()` собирает стадии в порядке приоритета:
++   - текущий сохранённый профиль на его точке входа;
++   - основные адреса: `.1` всех подсетей + случайные хосты, порт `2408`;
++   - другие основные порты на ближайших адресах;
++   - запасные порты;
++   - по одной быстрой стадии на каждую оставшуюся маску;
++   - два альтернативных размера мусора.
++   Жёсткий лимит — `MAX_CANDIDATES = 120`, чтобы подбор не превращался в
++   десятиминутный марафон.
++
++2. **Скан.** Каждая стадия превращается в набор `wireguard`-endpoint'ов в одном
++   конфиге sing-box. `checkWarpBatch()` поднимает движок один раз и параллельно
++   (8 туннелей) делает настоящий HTTPS-запрос через каждый кандидат. TCP-connect или
++   ping не считаются: WARP под DPI умеет завершать рукопожатие и молчать.
++
++3. **Проверка.** Из прошедших выбираются 5 самых быстрых. Они заново проверяются с
++   удержанием туннеля 18 секунд: WARP-под-DPI характерно умирает примерно через 15
++   секунд после успешного handshake. Выжившие опрашивают
++   `https://speed.cloudflare.com/meta` через свой же туннель и получают `colo`,
++   `country`, `city`, `clientIp`.
++
++4. **Выбор.** Российские выходы отбрасываются (`country=RU` или colo из
++   `DME SVX LED KJA REN OVB KZN AER VVO`). Победитель — самый быстрый из оставшихся;
++   профили с известной зарубежной страной стоят выше профилей с неизвестным выходом.
++   Следующие три сохраняются как запасные.
++
++5. **Сохранение.** `WarpObfuscationStore.saveCandidates()` пишет активный профиль в
++   старый ключ `obf:<сеть>` (его читает `VpnController.startWarp`) и весь список — в
++   `obf-pool:<сеть>`. Ключ сети прежний: Wi-Fi / MCC-MNC оператора / ethernet.
++
++## Ограничения
++
++- Подбор запускается **только вручную** и только при отключённом VPN: в приложении
++  один глобальный движок sing-box (`SingBoxEngine`), как и у остальных проверок.
++- Один прогон — это десятки handshake'ей. На нормальной сети обычно хватает первой
++  группы (около 45 кандидатов), на жёстко фильтрующей — до 120.
++- `speed.cloudflare.com` может быть недоступен при живом WARP. Это не отбраковывает
++  кандидата: профиль просто остаётся с неизвестным выходом.
++
++## Тесты
++
++`WarpAutotuneTest` проверяет:
++
++- состав и порядок масок, корректность `<b 0x...>`/`<r N>`-токенов;
++- что план начинается с текущей связки, покрывает подсети, порты и все маски;
++- дедупликацию `endpoint + mask + junk`;
++- отсев российских выходов и правило выбора победителя;
++- JSON-сериализацию новых полей и загрузку старых профилей без них.
