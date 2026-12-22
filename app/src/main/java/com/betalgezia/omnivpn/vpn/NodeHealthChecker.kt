@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.NonCancellable
@@ -40,6 +41,13 @@ sealed interface NodeHealth {
     data class Reachable(val latencyMs: Long) : NodeHealth
     data class Unreachable(val reason: String) : NodeHealth
 }
+
+/** One candidate's outcome from a WARP batch probe (see [NodeHealthChecker.checkWarpBatch]). */
+data class WarpBatchResult(
+    val node: Node,
+    val health: NodeHealth,
+    val exit: WarpExit? = null
+)
 
 enum class TestMode {
     /**
@@ -187,6 +195,174 @@ class NodeHealthChecker @Inject constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Probes a batch of WARP/AmneziaWG candidate endpoints in ONE engine run,
+     * the way Steer's WARP scan checks a pool of Cloudflare entry points:
+     * every candidate becomes its own `wireguard` endpoint in a single
+     * sing-box config (see [SingBoxConfigBuilder.buildProbeConfig]), and each
+     * one is exercised with a real HTTPS request through its own tunnel.
+     *
+     * Why a batch instead of [check] per candidate: a full Steer-style scan
+     * is dozens of endpoints, and starting/stopping the one global engine for
+     * each of them would dominate the run time. The engine can hold many
+     * WireGuard endpoints at once, so they are probed concurrently (bounded by
+     * [concurrency] and by one CommandClient per worker, same as
+     * [probeInParallel]).
+     *
+     * @param holdMs when > 0, a candidate that passed the first request is
+     * held open for this long and requested again. WARP's characteristic DPI
+     * failure is a successful handshake that goes silent ~15s later; without
+     * this second check a shape that dies mid-tunnel would be selected as
+     * "working" (the same reason [checkSustained] exists for single nodes).
+     * @param fetchExit when true, surviving candidates also fetch
+     * `speed.cloudflare.com/meta` through their own tunnel to learn the exit
+     * colo/country. The tuner uses it to reject Russian exits.
+     *
+     * Runs under the same [probeMutex] and single-engine constraint as
+     * [checkAll]; the caller must be disconnected.
+     */
+    suspend fun checkWarpBatch(
+        nodes: List<Node>,
+        timeoutMs: Int = WARP_BATCH_TIMEOUT_MS,
+        concurrency: Int = WARP_BATCH_CONCURRENCY,
+        holdMs: Long = 0L,
+        fetchExit: Boolean = false,
+        onResult: suspend (WarpBatchResult) -> Unit
+    ) {
+        val testable = nodes.filter { it.protocol == Protocol.AMNEZIAWG }
+        if (testable.isEmpty()) return
+
+        probeMutex.withLock {
+            val probe = SingBoxConfigBuilder.buildProbeConfig(testable)
+            for (node in testable) {
+                probe.buildErrors[node.id]?.let { onResult(WarpBatchResult(node, NodeHealth.Unreachable(it))) }
+            }
+            val tags = probe.tagsByNodeId
+            if (tags.isEmpty() || probe.json == null) return@withLock
+
+            if (engine.isRunning()) {
+                for (node in testable) {
+                    if (tags.containsKey(node.id)) {
+                        onResult(WarpBatchResult(node, NodeHealth.Unreachable("Disconnect the VPN before tuning")))
+                    }
+                }
+                return@withLock
+            }
+
+            val vetted = try {
+                OmniVpnApplication.libboxReady.await()
+                vetProbeConfig(testable, probe) { node, health -> onResult(WarpBatchResult(node, health)) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                android.util.Log.w(TAG, "checkWarpBatch: config pre-check failed, testing the batch as built", t)
+                probe
+            }
+            val vettedJson = vetted.json ?: return@withLock
+            val vettedTags = vetted.tagsByNodeId
+
+            runCatching {
+                OmniVpnApplication.libboxReady.await()
+                engine.start(vettedJson, ProbePlatformInterface(context), ProbeCommandServerHandler(), emitEvents = false)
+            }.onFailure { t ->
+                android.util.Log.e(TAG, "checkWarpBatch: probe engine failed to start", t)
+                for (node in testable) {
+                    if (vettedTags.containsKey(node.id)) {
+                        onResult(WarpBatchResult(node, NodeHealth.Unreachable(t.message ?: "Probe failed to start")))
+                    }
+                }
+                return@withLock
+            }
+
+            try {
+                val sentinelClient = connectCommandClient()
+                try {
+                    val sentinel = probeOnce(sentinelClient, probe.sentinelTag, SENTINEL_TIMEOUT_MS)
+                    if (sentinel is ProbeOutcome.Reached) {
+                        error(
+                            "Test aborted: a request through a deliberately dead outbound succeeded, " +
+                                "so probes are not going through the servers at all"
+                        )
+                    }
+                } finally {
+                    runCatching { sentinelClient.disconnect() }
+                }
+
+                val gate = Semaphore(concurrency.coerceAtLeast(1))
+                val resultLock = Mutex()
+                coroutineScope {
+                    for (node in testable) {
+                        val tag = vettedTags[node.id] ?: continue
+                        launch(Dispatchers.IO) {
+                            gate.withPermit {
+                                val client = runCatching { connectCommandClient() }.getOrElse {
+                                    android.util.Log.w(TAG, "checkWarpBatch: worker client failed", it)
+                                    resultLock.withLock {
+                                        onResult(WarpBatchResult(node, NodeHealth.Unreachable("Probe client failed")))
+                                    }
+                                    return@withPermit
+                                }
+                                try {
+                                    val first = probeOnce(client, tag, timeoutMs)
+                                    var health: NodeHealth = first.toHealth()
+                                    if (first is ProbeOutcome.Reached && holdMs > 0) {
+                                        delay(holdMs)
+                                        val second = probeOnce(client, tag, timeoutMs)
+                                        if (second !is ProbeOutcome.Reached) {
+                                            health = NodeHealth.Unreachable(
+                                                "Passed the handshake, died after ${holdMs / 1000}s"
+                                            )
+                                        }
+                                    }
+                                    val exit = if (fetchExit && health is NodeHealth.Reachable) {
+                                        fetchWarpExit(client, tag)
+                                    } else {
+                                        null
+                                    }
+                                    resultLock.withLock { onResult(WarpBatchResult(node, health, exit)) }
+                                } finally {
+                                    runCatching { client.disconnect() }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    runCatching { engine.stop(emitDisconnected = false) }
+                        .onFailure { android.util.Log.w(TAG, "checkWarpBatch: engine.stop failed", it) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Reads Cloudflare's own exit metadata through [tag]'s tunnel. null is a
+     * normal outcome: some networks block the metadata host while WARP itself
+     * works, and that must not disqualify an otherwise healthy candidate.
+     */
+    private suspend fun fetchWarpExit(client: CommandClient, tag: String): WarpExit? {
+        val result = withTimeoutOrNull((META_TIMEOUT_MS + WATCHDOG_GRACE_MS).toLong()) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    client.getURLViaOutbound(tag, META_URL, META_TIMEOUT_MS, MAX_META_BYTES, HTTPHeaders())
+                }
+            }.getOrNull()
+        } ?: return null
+        if (result.status() != 200) return null
+        val content = result.content().orEmpty()
+        if (content.isBlank()) return null
+        return runCatching {
+            val json = org.json.JSONObject(content)
+            WarpExit(
+                colo = json.optString("colo").takeIf { it.isNotBlank() },
+                country = json.optString("country").takeIf { it.isNotBlank() },
+                city = json.optString("city").takeIf { it.isNotBlank() },
+                ip = json.optString("clientIp").takeIf { it.isNotBlank() }
+            ).takeIf { it.hasData }
+        }.getOrNull()
     }
 
     /**
@@ -687,6 +863,18 @@ class NodeHealthChecker @Inject constructor(
         const val CONNECT_TIMEOUT_MS = 3000L
         const val WATCHDOG_GRACE_MS = 1500
         const val MAX_RESPONSE_BYTES = 8192
+        // WARP autotune batches: a WARP handshake plus one HTTPS request is
+        // slower than a proxy probe, but a dead anycast address has to be
+        // written off fast enough that dozens of candidates stay practical.
+        const val WARP_BATCH_TIMEOUT_MS = 5000
+        // Eight tunnels at once: enough to scan a /24's worth of candidates in
+        // a few waves, few enough that a phone's radio and sing-box keep up.
+        const val WARP_BATCH_CONCURRENCY = 8
+        const val META_TIMEOUT_MS = 5000
+        const val MAX_META_BYTES = 16384
+        // Cloudflare's own view of the connection: colo, country, city, IP.
+        // Steer uses the same endpoint to refuse Russian exits.
+        const val META_URL = "https://speed.cloudflare.com/meta"
         // generate_204 is defined to answer with exactly this status and an empty
         // body - nothing else, ever - which is what makes it useful here: it's a
         // response shape a Reality camouflage site (or anything else that isn't
