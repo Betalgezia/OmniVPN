@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import android.telephony.TelephonyManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
+import org.json.JSONArray
 
 /**
  * Persists a tuned [AwgObfuscation] profile *per network*, because the DPI

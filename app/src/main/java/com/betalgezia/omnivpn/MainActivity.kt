@@ -1,5 +1,6 @@
 package com.betalgezia.omnivpn
 
+import com.betalgezia.omnivpn.vpn.WarpMasks
 import dagger.hilt.android.AndroidEntryPoint
 import android.os.Bundle
 import android.content.Intent
