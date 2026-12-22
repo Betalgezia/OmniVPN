@@ -54,6 +54,7 @@ Implemented:
 - HTTPS-only subscription fetching with bounded redirects/body size and per-source Room replacement.
 - Room-backed node/subscription persistence.
 - Cloudflare WARP bootstrap, optional WARP+ license application and encrypted AndroidKeyStore cache.
+- Steer-style WARP obfuscation autotune: Cloudflare endpoint pool + port scan, I1 mask rotation (QUIC/DNS/STUN/iCloud/SIP), real-traffic verification, Russian-exit filtering and ranked fallbacks.
 - Minimal functional Compose UI and VPN permission flow.
 - Gradle Wrapper 9.3.1 committed to the repository.
 - GitHub Actions build/test workflow plus Gradle Wrapper integrity validation.
@@ -121,6 +122,32 @@ For the current Android build, the Kotlin/Java bytecode target is Java 17.
 
 GitHub Actions runs on pushes to `main`, pull requests targeting `main`, and manual `workflow_dispatch`. Commits made by automation with GitHub's `GITHUB_TOKEN` do not normally create another workflow run, so for a deterministic CI check use **Run workflow** or push from a human-authenticated account. citeturn420831search0
 
+
+## WARP obfuscation autotune (Steer-style)
+
+The Settings sheet's **«Подобрать параметры»** button now uses the same selection method as
+the Steer engine in [Zapret Manager](https://github.com/StressOzz/Zapret-Manager): it does
+not trust a single hardcoded WARP endpoint, and it does not vary real WireGuard packets
+(Cloudflare only understands vanilla WireGuard).
+
+Instead it walks the variables that are safe to change before the handshake:
+
+1. the current saved profile, to confirm what already works;
+2. Cloudflare's published WARP `/24` pools (`.1` plus random hosts) on port `2408`;
+3. the other main WARP ports (`500`, `4500`, `1701`, `987`);
+4. a spread of the extended WARP port list;
+5. the I1 decoy mask rotation - QUIC, fresh QUIC, DNS, STUN, iCloud DNS, SIP, no mask;
+6. two alternate junk sizes (`jc/jmin/jmax`) as a last resort.
+
+Every candidate is a real AmneziaWG-over-WARP tunnel in one sing-box engine run, checked
+with an actual HTTPS request. The fastest survivors are then held open for 18 seconds
+(WARP's characteristic "handshake passes, tunnel dies" DPI failure) and asked for their
+exit through `speed.cloudflare.com/meta`; Russian exits are discarded, exactly like Steer's
+`DME SVX LED KJA REN OVB KZN AER VVO` list. The fastest surviving non-Russian combination is
+applied, and the next three are stored as fallbacks.
+
+See [docs/warp-autotune.md](docs/warp-autotune.md) for the full algorithm and the mapping
+to Steer's shell functions.
 
 ## Remaining verification
 

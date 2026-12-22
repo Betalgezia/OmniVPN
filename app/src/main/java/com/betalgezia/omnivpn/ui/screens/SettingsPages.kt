@@ -404,8 +404,9 @@ private fun ObfuscationPage(viewModel: MainViewModel) {
     LaunchedEffect(Unit) { viewModel.refreshWarpState() }
 
     Text(
-        "Параметры «мусорных» пакетов для AmneziaWG и WARP. Если соединение режется провайдером, " +
-            "подбор переберёт около 15 вариантов на трёх лучших адресах WARP.",
+        "Параметры «мусорных» пакетов для AmneziaWG и WARP. Подбор перебирает адреса и порты " +
+            "Cloudflare WARP и маски первого пакета (QUIC, DNS, STUN, iCloud, SIP), проверяя каждую связку " +
+            "настоящим туннелем. Занимает 1–3 минуты.",
         style = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
         color = c.neutral700
     )
@@ -443,8 +444,15 @@ private fun ObfuscationPage(viewModel: MainViewModel) {
             )
         }
         is TuneState.Running -> OrganicCard(spacing = 10.dp) {
+            Text(state.stage, style = OrganicType.bodyStrong.copy(fontSize = 14.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            state.mask?.takeIf { it.isNotBlank() }?.let {
+                Text("маска: $it", style = OrganicType.mono, color = c.neutral600)
+            }
             Row {
-                Text("Вариант ${state.step} из ${state.total}", style = OrganicType.bodyStrong.copy(fontSize = 14.sp), color = c.text, modifier = Modifier.weight(1f))
+                Text(
+                    if (state.total > 0) "Проверено ${state.step} из ${state.total}" else "Готовим перебор…",
+                    style = OrganicType.bodyStrong.copy(fontSize = 14.sp), color = c.text, modifier = Modifier.weight(1f)
+                )
                 Text("рабочих: ${state.okCount}", style = OrganicType.bodyStrong.copy(fontSize = 14.sp), color = c.sage700)
             }
             val progress by animateFloatAsState(
@@ -458,26 +466,41 @@ private fun ObfuscationPage(viewModel: MainViewModel) {
             state.log.forEach { line ->
                 val ok = line.latencyMs != null
                 val ink = if (ok) c.sage600 else c.neutral500
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(ink))
-                    Text(
-                        tuneCandidateLabel(line.candidate),
-                        style = OrganicType.mono,
-                        color = c.neutral700,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(if (ok) "${line.latencyMs} мс" else "нет рукопожатия", style = OrganicType.mono, color = ink)
+                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.padding(top = 4.dp).size(7.dp).clip(CircleShape).background(ink))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            tuneCandidateShortLabel(line.candidate),
+                            style = OrganicType.mono,
+                            color = c.neutral700,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        line.detail?.let { detail ->
+                            Text(
+                                detail,
+                                style = OrganicType.meta.copy(fontSize = 9.5.sp),
+                                color = c.neutral600,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(if (ok) "${line.latencyMs} мс" else "—", style = OrganicType.mono, color = ink)
                 }
             }
             OrganicButton("Остановить", onClick = viewModel::cancelTune, kind = ButtonKind.Secondary)
         }
         is TuneState.Found -> OrganicCard(color = c.sage100, spacing = 8.dp) {
-            Text("Найден рабочий вариант · ${state.latencyMs} мс", style = OrganicType.groupTitle, color = c.sage800)
+            Text("Найдена рабочая связка · ${state.latencyMs} мс", style = OrganicType.groupTitle, color = c.sage800)
             Text(tuneCandidateLabel(state.best), style = OrganicType.mono, color = c.sage800)
             Text(
-                "Рабочих вариантов: ${state.okCount} из ${state.total}. Выбран самый быстрый.",
+                buildString {
+                    append("Рабочих связок: ${state.okCount}. ")
+                    state.exit?.label?.takeIf { it.isNotBlank() }?.let { append("Узел выхода: $it. ") }
+                    append("Выбран самый быстрый зарубежный.")
+                    if (state.alternatives.isNotEmpty()) append(" Запасных рабочих: ${state.alternatives.size}.")
+                },
                 style = OrganicType.secondary,
                 color = c.neutral700
             )
@@ -487,8 +510,8 @@ private fun ObfuscationPage(viewModel: MainViewModel) {
             }
         }
         is TuneState.NotFound -> OrganicCard(color = c.accent100, spacing = 8.dp) {
-            Text("Рабочих вариантов не найдено", style = OrganicType.groupTitle, color = c.accent800)
-            Text("Текущие параметры не изменены.", style = OrganicType.secondary, color = c.neutral700)
+            Text("Рабочих связок не найдено", style = OrganicType.groupTitle, color = c.accent800)
+            Text("Проверено ${state.total} вариантов. Текущие параметры не изменены.", style = OrganicType.secondary, color = c.neutral700)
             Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OrganicButton("Повторить", onClick = viewModel::startTune, kind = ButtonKind.Secondary, modifier = Modifier.weight(1f))
                 OrganicButton("Закрыть", onClick = viewModel::dismissTune, kind = ButtonKind.Secondary, modifier = Modifier.weight(1f))

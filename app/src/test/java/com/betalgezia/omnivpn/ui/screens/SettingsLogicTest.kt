@@ -1,6 +1,7 @@
 package com.betalgezia.omnivpn.ui.screens
 
 import com.betalgezia.omnivpn.vpn.AwgObfuscation
+import com.betalgezia.omnivpn.vpn.WarpMasks
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -29,12 +30,23 @@ class SettingsLogicTest {
 
     @Test
     fun obfuscationTexts() {
-        val tuned = AwgObfuscation(jc = 4, jmin = 40, jmax = 70, i1 = "<b 0xc00000000108><r 700>", endpoint = "162.159.192.7:2408")
+        val tuned = AwgObfuscation(
+            jc = 4, jmin = 40, jmax = 70, i1 = "<b 0xc00000000108><r 700>",
+            endpoint = "162.159.192.7:2408", maskId = WarpMasks.QUIC
+        )
         assertEquals(
-            listOf("jc 4", "jmin 40", "jmax 70", "i1 QUIC", "s1–s4 0", "h1–h4 стд", "162.159.192.7:2408"),
+            listOf("jc 4", "jmin 40", "jmax 70", "маска QUIC", "ep 162.159.192.7:2408", "s1–s4 0", "h1–h4 стд"),
             obfuscationChips(tuned)
         )
-        assertEquals("jc 4 · 40–70 · QUIC · 162.159.192.7", tuneCandidateLabel(tuned))
-        assertEquals("jc 8 · 64–128 · без i1", tuneCandidateLabel(AwgObfuscation(jc = 8, jmin = 64, jmax = 128, i1 = null)))
+        assertEquals("jc 4 · 40–70 · QUIC · 162.159.192.7:2408", tuneCandidateLabel(tuned))
+        assertEquals("QUIC · 162.159.192.7:2408", tuneCandidateShortLabel(tuned))
+        assertEquals(
+            "jc 8 · 64–128 · без маски · авто",
+            tuneCandidateLabel(AwgObfuscation(jc = 8, jmin = 64, jmax = 128, i1 = null, maskId = WarpMasks.NONE))
+        )
+        assertEquals(
+            "jc 4 · 40–70 · QUIC · 162.159.192.7:2408 · FRA · DE",
+            tuneCandidateLabel(tuned.copy(colo = "FRA", country = "DE"))
+        )
     }
 }

@@ -319,7 +319,7 @@ class MainViewModel @Inject constructor(
         tuneJob?.cancel()
         // Placeholder so the sheet switches to the "running" UI immediately;
         // the first real emit replaces it with an accurate step/total.
-        _tuneState.value = TuneState.Running(0, 15, emptyList(), 0)
+        _tuneState.value = TuneState.Running("Готовим перебор…", 0, 0, emptyList(), 0)
         tuneJob = viewModelScope.launch {
             _busy.value = true
             try {
@@ -349,7 +349,7 @@ class MainViewModel @Inject constructor(
     fun applyTune() {
         val found = _tuneState.value as? TuneState.Found ?: return
         viewModelScope.launch {
-            warpObfuscationTuner.apply(found.best)
+            warpObfuscationTuner.apply(found.best, found.alternatives)
             refreshWarpState()
             _tuneState.value = TuneState.Idle
             _message.value = "Обфускация применена для этой сети"
