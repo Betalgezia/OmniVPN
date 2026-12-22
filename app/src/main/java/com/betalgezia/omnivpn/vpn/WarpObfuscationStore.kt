@@ -51,15 +51,40 @@ class WarpObfuscationStore @Inject constructor(@ApplicationContext private val c
     /** The saved profile for the current network, or the built-in default. */
     fun currentOrDefault(): AwgObfuscation = load() ?: WarpAccount.DEFAULT_OBFUSCATION
 
-    fun save(networkKey: String, obf: AwgObfuscation) {
-        prefs.edit().putString(key(networkKey), obf.toJson()).apply()
+    fun save(networkKey: String, obf: AwgObfuscation) = saveCandidates(networkKey, listOf(obf))
+
+    /**
+     * Saves the winner plus the other verified profiles from the same run.
+     * The first entry is the active one ([load] reads it); the rest are kept
+     * so the UI can say how many alternatives were found, and so a future
+     * Steer-style "switch to the next live tunnel" step doesn't have to
+     * rescan the whole Cloudflare pool.
+     */
+    fun saveCandidates(networkKey: String, candidates: List<AwgObfuscation>) {
+        if (candidates.isEmpty()) return
+        val json = JSONArray().apply { candidates.forEach { put(it.toJson()) } }
+        prefs.edit()
+            .putString(key(networkKey), candidates.first().toJson())
+            .putString(poolKey(networkKey), json.toString())
+            .apply()
+    }
+
+    /** All verified profiles saved for [networkKey], active one first. */
+    fun loadCandidates(networkKey: String = currentNetworkKey()): List<AwgObfuscation> {
+        val raw = prefs.getString(poolKey(networkKey), null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index -> AwgObfuscation.fromJson(array.getString(index)) }
+        }.getOrDefault(emptyList())
     }
 
     fun clear(networkKey: String = currentNetworkKey()) {
-        prefs.edit().remove(key(networkKey)).apply()
+        prefs.edit().remove(key(networkKey)).remove(poolKey(networkKey)).apply()
     }
 
     private fun key(networkKey: String) = "obf:$networkKey"
+
+    private fun poolKey(networkKey: String) = "obf-pool:$networkKey"
 
     companion object {
         private const val PREFS = "omnivpn_obfuscation"

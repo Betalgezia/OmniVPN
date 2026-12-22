@@ -2216,10 +2216,14 @@ private fun SecondaryButton(
 // ============================ Obfuscation card =========================
 
 private fun obfLabel(obf: AwgObfuscation): String {
-    val i1 = if (obf.i1.isNullOrBlank()) "—" else "QUIC"
-    val ep = obf.endpoint?.substringBefore(':')?.let { " · $it" } ?: ""
-    return "jc ${obf.jc} · ${obf.jmin}–${obf.jmax} · i1 $i1$ep"
+    val mask = WarpMasks.labelFor(obf.maskId)
+    val ep = obf.endpoint ?: "авто"
+    val exit = obf.exit?.label?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+    return "jc ${obf.jc} · ${obf.jmin}–${obf.jmax} · $mask · $ep$exit"
 }
+
+private fun obfShortLabel(obf: AwgObfuscation): String =
+    "${WarpMasks.labelFor(obf.maskId)} · ${obf.endpoint ?: "авто"}"
 
 @androidx.compose.runtime.Composable
 private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn: Boolean) {
@@ -2253,9 +2257,10 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
         // Current-value chips
         val chips = buildList {
             add("jc ${obf.jc}"); add("jmin ${obf.jmin}"); add("jmax ${obf.jmax}")
-            add("i1 ${if (obf.i1.isNullOrBlank()) "нет" else "QUIC"}")
+            add("маска ${WarpMasks.labelFor(obf.maskId)}")
+            add("ep ${obf.endpoint ?: "авто"}")
+            obf.exit?.label?.takeIf { it.isNotBlank() }?.let { add("узел $it") }
             add("s1–s4 0"); add("h1–h4 стд")
-            obf.endpoint?.let { add("ep ${it.substringBefore(':')}") }
         }
         MonoChipRow(chips)
         Spacer(Modifier.height(11.dp))
@@ -2280,14 +2285,23 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
                 }
                 Spacer(Modifier.height(7.dp))
                 Text(
-                    "Подбор запускается только вручную: около 15 вариантов проверяются на 3 лучших адресах WARP. " +
-                        "Пока вы его не запустите, используются стандартные параметры.",
+                    "Перебирает адреса и порты Cloudflare WARP и маски первого пакета " +
+                        "(QUIC, DNS, STUN, iCloud, SIP), проверяя каждую связку настоящим туннелем. " +
+                        "Занимает 1–3 минуты. Пока вы его не запустите, используются стандартные параметры.",
                     fontSize = 11.5.sp, color = Nocturne.neutral500
                 )
             }
             is TuneState.Running -> {
+                Text(st.stage, fontSize = 12.5.sp, color = Nocturne.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                st.mask?.takeIf { it.isNotBlank() }?.let {
+                    Text("маска: $it", fontSize = 11.sp, color = Nocturne.neutral500)
+                }
+                Spacer(Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Вариант ${st.step} из ${st.total}", fontSize = 12.5.sp, color = Nocturne.text, modifier = Modifier.weight(1f))
+                    Text(
+                        if (st.total > 0) "Проверено ${st.step} из ${st.total}" else "Готовим перебор…",
+                        fontSize = 12.5.sp, color = Nocturne.neutral300, modifier = Modifier.weight(1f)
+                    )
                     if (st.okCount > 0) Text("рабочих: ${st.okCount}", fontSize = 12.5.sp, color = Nocturne.warpAmber, fontFamily = FontFamily.Monospace)
                 }
                 Spacer(Modifier.height(8.dp))
@@ -2298,10 +2312,28 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
                 Spacer(Modifier.height(8.dp))
                 st.log.forEach { line ->
                     val ok = line.latencyMs != null
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(vertical = 1.dp)) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(if (ok) Nocturne.connected else Nocturne.neutral600))
-                        Text(obfLabel(line.candidate), fontSize = 11.sp, color = Nocturne.neutral400, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        Text(if (ok) "${line.latencyMs} мс" else "нет рукопожатия", fontSize = 11.sp, color = if (ok) Nocturne.connected else Nocturne.neutral600, fontFamily = FontFamily.Monospace)
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+                        Box(Modifier.padding(top = 4.dp).size(6.dp).clip(CircleShape).background(if (ok) Nocturne.connected else Nocturne.neutral600))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                obfShortLabel(line.candidate),
+                                fontSize = 11.sp, color = Nocturne.neutral400,
+                                fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            line.detail?.let { detail ->
+                                Text(
+                                    detail,
+                                    fontSize = 9.5.sp,
+                                    color = if (ok) Nocturne.neutral500 else Nocturne.neutral600,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Text(
+                            if (ok) "${line.latencyMs} мс" else "—",
+                            fontSize = 11.sp, color = if (ok) Nocturne.connected else Nocturne.neutral600,
+                            fontFamily = FontFamily.Monospace
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -2311,11 +2343,19 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
                 Column(
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Nocturne.connected.copy(alpha = 0.10f)).border(1.dp, Nocturne.connected.copy(alpha = 0.35f), RoundedCornerShape(10.dp)).padding(11.dp)
                 ) {
-                    Text("Найден рабочий вариант · ${st.latencyMs} мс", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Nocturne.connected)
+                    Text("Найдена рабочая связка · ${st.latencyMs} мс", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = Nocturne.connected)
                     Spacer(Modifier.height(6.dp))
                     Text(obfLabel(st.best), fontSize = 11.5.sp, color = Nocturne.neutral200, fontFamily = FontFamily.Monospace)
                     Spacer(Modifier.height(4.dp))
-                    Text("Рабочих вариантов: ${st.okCount} из ${st.total}. Выбран самый быстрый.", fontSize = 11.5.sp, color = Nocturne.neutral400)
+                    Text(
+                        buildString {
+                            append("Рабочих связок: ${st.okCount}. ")
+                            st.exit?.label?.takeIf { it.isNotBlank() }?.let { append("Узел выхода: $it. ") }
+                            append("Выбран самый быстрый зарубежный.")
+                            if (st.alternatives.isNotEmpty()) append(" Запасных рабочих: ${st.alternatives.size}.")
+                        },
+                        fontSize = 11.5.sp, color = Nocturne.neutral400
+                    )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlineButton(label = "Применить", color = Nocturne.connected, enabled = true, modifier = Modifier.weight(1f), onClick = { viewModel.applyTune() }) {}
@@ -2327,9 +2367,9 @@ private fun ObfuscationCard(viewModel: MainViewModel, busy: Boolean, canStartVpn
                 Column(
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Nocturne.error.copy(alpha = 0.10f)).padding(11.dp)
                 ) {
-                    Text("Рабочих вариантов не найдено", fontSize = 13.sp, color = Nocturne.error)
+                    Text("Рабочих связок не найдено", fontSize = 13.sp, color = Nocturne.error)
                     Spacer(Modifier.height(4.dp))
-                    Text("Текущие параметры не изменены.", fontSize = 11.5.sp, color = Nocturne.neutral400)
+                    Text("Проверено ${st.total} вариантов. Текущие параметры не изменены.", fontSize = 11.5.sp, color = Nocturne.neutral400)
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                         SecondaryButton(label = "Повторить", enabled = !busy && canStartVpn, modifier = Modifier.weight(1f), onClick = { viewModel.startTune() }) {}
