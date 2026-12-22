@@ -155,7 +155,7 @@ object WarpMasks {
     internal fun stunDecoy(random: Random): String {
         val payload = (4 + random.nextInt(5)) * 4
         return "<b 0x0001" + hex4(payload + 4) + "2112a442><r 12><b 0x8022" +
-            hex4(payload) + randomAlnum(random, payload) + ">"
+            hex4(payload) + randomHex(random, payload) + ">"
     }
 
     /**
@@ -183,6 +183,9 @@ object WarpMasks {
 
     private fun randomAlnum(random: Random, length: Int): String =
         buildString { repeat(length) { append(ALPHABET[random.nextInt(ALPHABET.size)]) } }
+
+    private fun randomHex(random: Random, byteCount: Int): String =
+        buildString { repeat(byteCount) { append(hex2(random.nextInt(256))) } }
 
     private fun ByteArray.toHex(): String = joinToString("") { hex2(it.toInt() and 0xff) }
 
